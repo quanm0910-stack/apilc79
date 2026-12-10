@@ -2,13 +2,15 @@ import os
 import json
 import time
 import threading
+import math
 import requests
 from flask import Flask, Response, render_template_string
 from datetime import datetime
+from typing import Optional
 
 app = Flask(__name__)
 
-# ===== CẤU HÌNH API =====
+# ===== CẤU HÌNH API (GIỮ NGUYÊN TELE68) =====
 SOURCE_API_MD5 = [
     "https://wtxmd52.tele68.com/v1/txmd5/sessions?cp=R&cl=R&pf=web&at=897ccdd1391cdbb50091fe7cd3283dd7",
 ]
@@ -18,7 +20,7 @@ SOURCE_API_THUONG = [
 
 HISTORY_FILE_MD5 = "history_md5.json"
 HISTORY_FILE_THUONG = "history_thuong.json"
-CREDIT = "chủ nguồn api @Duykhanhios"
+CREDIT = "chủ nguồn api @Joyboy36vn"
 
 lock = threading.Lock()
 MAX_GLOBAL_HISTORY = 2000
@@ -43,79 +45,249 @@ BROWSER_HEADERS = {
     "Origin": "https://tele68.com",
 }
 
-# ================== THUẬT TOÁN ==================
-def _recent_weighted(recent, decay=1.0):
-    tai_w = xiu_w = 0.0
-    n = len(recent)
-    for i, s in enumerate(recent):
-        w = (i + 1) * (decay ** (n - 1 - i))
-        if s == "Tài": tai_w += w
-        else: xiu_w += w
-    return tai_w, xiu_w
+# ================== 16 THUẬT TOÁN ENSEMBLE (port từ 14 tt cơ bản.txt) ==================
+def _opposite(s):
+    return "XỈU" if s == "TÀI" else "TÀI"
 
-def _streak_info(seq):
-    if not seq: return None, 0
-    last = seq[-1]; s = 1; i = len(seq) - 2
-    while i >= 0 and seq[i] == last:
-        s += 1; i -= 1
-    return last, s
+def _streak(h):
+    if not h: return {"side": None, "len": 0}
+    side = h[-1]; ln = 1
+    for i in range(len(h)-2, -1, -1):
+        if h[i] == side: ln += 1
+        else: break
+    return {"side": side, "len": ln}
 
-def _momentum(seq, short=5, long=15):
-    n = len(seq)
-    if n < long: return 0.0
-    return (seq[-short:].count("Tài") / short) - (seq[-long:].count("Tài") / long)
+def _runs(h):
+    r = []
+    for s in h:
+        if s not in ("TÀI","XỈU"): continue
+        if not r or r[-1]["v"] != s: r.append({"v": s, "n": 1})
+        else: r[-1]["n"] += 1
+    return r
 
-def _markov(seq, order=2, min_samples=3):
-    n = len(seq)
-    if n < order + min_samples: return 0.5
-    ctx = seq[-order:]; ct = cx = 0
-    for i in range(n - order):
-        if seq[i:i + order] == ctx:
-            if seq[i + order] == "Tài": ct += 1
-            else: cx += 1
-    tot = ct + cx
-    return (ct + 0.5) / (tot + 1) if tot >= min_samples else 0.5
+def _wilson(wins, total, z=1.96):
+    if total <= 0: return 0.0
+    p = wins/total
+    denom = 1 + z*z/total
+    centre = p + z*z/(2*total)
+    margin = z*math.sqrt((p*(1-p)+z*z/(4*total))/total)
+    return max(0.0, min(1.0, (centre-margin)/denom))
+
+def _markov(h, order):
+    if len(h) < order + 3: return None
+    current = "".join(h[-order:])
+    cnt = {"TÀI": 0, "XỈU": 0}
+    for i in range(len(h)-order):
+        state = "".join(h[i:i+order])
+        if state == current:
+            nxt = h[i+order]
+            if nxt in cnt: cnt[nxt] += 1
+    total = cnt["TÀI"] + cnt["XỈU"]
+    if total < 2: return None
+    if cnt["TÀI"] > cnt["XỈU"]:
+        return {"pred":"TÀI","conf":_wilson(cnt["TÀI"],total),"reason":f"Markov{order}_TÀI","type":"stat"}
+    if cnt["XỈU"] > cnt["TÀI"]:
+        return {"pred":"XỈU","conf":_wilson(cnt["XỈU"],total),"reason":f"Markov{order}_XỈU","type":"stat"}
+    return None
+
+def tx_a_trend(h):
+    n = 5
+    if len(h) < n: return None
+    r = h[-n:]; tai = r.count("TÀI"); xiu = n - tai
+    if tai/n > 0.6: return {"pred":"TÀI","conf":_wilson(tai,n),"reason":"Trend_TÀI","type":"trend"}
+    if xiu/n > 0.6: return {"pred":"XỈU","conf":_wilson(xiu,n),"reason":"Trend_XỈU","type":"trend"}
+    return None
+
+def tx_a_revert(h):
+    n = 8
+    if len(h) < n: return None
+    r = h[-n:]; tai = r.count("TÀI")
+    if tai/n > 0.75: return {"pred":"XỈU","conf":0.65,"reason":"Revert_Over_TÀI","type":"counter"}
+    if (n-tai)/n > 0.75: return {"pred":"TÀI","conf":0.65,"reason":"Revert_Over_XỈU","type":"counter"}
+    return None
+
+def tx_a_momentum(h):
+    if len(h) < 10: return None
+    l5 = h[-5:]; p5 = h[-10:-5]
+    tl = l5.count("TÀI"); tp = p5.count("TÀI")
+    if tl - tp >= 2: return {"pred":"TÀI","conf":0.60,"reason":"Momentum_TÀI","type":"trend"}
+    if (5-tl)-(5-tp) >= 2: return {"pred":"XỈU","conf":0.60,"reason":"Momentum_XỈU","type":"trend"}
+    return None
+
+def tx_a_markov1(h): return _markov(h,1)
+def tx_a_markov2(h): return _markov(h,2)
+def tx_a_markov3(h): return _markov(h,3)
+
+def tx_a_stk_follow(h):
+    s = _streak(h)
+    if s["len"] in (2,3):
+        return {"pred":s["side"],"conf":0.55,"reason":f"Streak_Follow_{s['len']}","type":"pattern"}
+    return None
+
+def tx_a_stk_break(h):
+    s = _streak(h)
+    if 4 <= s["len"] < 7:
+        return {"pred":_opposite(s["side"]),"conf":0.60+s["len"]*0.02,"reason":f"Streak_Break_{s['len']}","type":"counter"}
+    return None
+
+def tx_a_dragon(h):
+    s = _streak(h)
+    if s["len"] >= 7:
+        return {"pred":s["side"],"conf":0.75,"reason":f"Dragon_{s['len']}","type":"pattern"}
+    return None
+
+def tx_a_pingpong(h):
+    if len(h) < 6: return None
+    r = h[-6:]
+    if all(r[i] != r[i-1] for i in range(1,6)):
+        return {"pred":_opposite(r[-1]),"conf":0.70,"reason":"PingPong","type":"pattern"}
+    return None
+
+def tx_a_pattern46(h):
+    if len(h) < 4: return None
+    tail = "".join(h[-3:])
+    if tail == "TÀITÀIXỈU": return {"pred":"XỈU","conf":0.65,"reason":"Pattern_2_2","type":"pattern"}
+    if tail == "XỈUXỈUTÀI": return {"pred":"TÀI","conf":0.65,"reason":"Pattern_2_2","type":"pattern"}
+    return None
+
+def tx_a_hotzone(h):
+    if len(h) < 8: return None
+    l4 = h[-4:].count("TÀI")/4
+    p4 = h[-8:-4].count("TÀI")/4
+    if l4 - p4 > 0.25 and l4 >= 0.6:
+        return {"pred":"TÀI","conf":0.65,"reason":"Hotzone_TÀI","type":"stat"}
+    if (1-l4)-(1-p4) > 0.25 and (1-l4) >= 0.6:
+        return {"pred":"XỈU","conf":0.65,"reason":"Hotzone_XỈU","type":"stat"}
+    return None
+
+def tx_a_runlen(h):
+    if len(h) < 10: return None
+    streaks = []; cur = 1
+    for i in range(1, len(h)):
+        if h[i] == h[i-1]: cur += 1
+        else: streaks.append(cur); cur = 1
+    streaks.append(cur)
+    avg = sum(streaks)/len(streaks) if streaks else 1
+    cl = _streak(h)["len"]
+    if cl >= avg*2:
+        return {"pred":_opposite(h[-1]),"conf":0.65,"reason":"RunLen_Break","type":"counter"}
+    return None
+
+def tx_a_bayesian(h):
+    if len(h) < 5: return None
+    wt = wx = 0.0
+    for i, res in enumerate(h):
+        w = math.pow(1.08, i)
+        if res == "TÀI": wt += w
+        else: wx += w
+    total = wt + wx
+    p = wt/total
+    if p > 0.54: return {"pred":"TÀI","conf":p,"reason":"Bayesian_TÀI","type":"stat"}
+    if p < 0.46: return {"pred":"XỈU","conf":1-p,"reason":"Bayesian_XỈU","type":"stat"}
+    return None
+
+def tx_a_cycle(h):
+    runs = _runs(h)
+    if len(runs) < 5: return None
+    closed = runs[:-1]; cur = runs[-1]; best = None
+    for L in range(1, 5):
+        if len(closed) < L*2: continue
+        pat = [closed[i]["n"] for i in range(len(closed)-L, len(closed))]
+        if L == 1: pat = [pat[0], pat[0]]
+        reps = 1; idx = len(closed)-L-1; p = L-1
+        while idx >= 0:
+            if closed[idx]["n"] != pat[p]: break
+            idx -= 1; p -= 1
+            if p < 0: p = L-1; reps += 1
+        if reps < 2: continue
+        next_len = pat[0]
+        expect_side = _opposite(closed[-1]["v"])
+        if cur["v"] != expect_side: continue
+        if cur["n"] < next_len:
+            cand = {"pred":cur["v"],"conf":0.60+min(0.12,reps*0.02),"reason":f"Cycle_L{L}_x{reps}_fill","type":"pattern"}
+        else:
+            cand = {"pred":_opposite(cur["v"]),"conf":0.62+min(0.12,reps*0.02),"reason":f"Cycle_L{L}_x{reps}","type":"pattern"}
+        if best is None or cand["conf"] > best["conf"]: best = cand
+    return best
+
+def tx_a_maj7(h):
+    if len(h) < 7: return None
+    r = h[-7:]; tai = r.count("TÀI")
+    if tai >= 5: return {"pred":"TÀI","conf":0.58+(tai-5)*0.04,"reason":"Maj7_TÀI","type":"trend"}
+    if tai <= 2: return {"pred":"XỈU","conf":0.58+(2-tai)*0.04,"reason":"Maj7_XỈU","type":"trend"}
+    return None
+
+TX_ALGO_FUNCS = [
+    tx_a_trend, tx_a_revert, tx_a_momentum,
+    tx_a_markov1, tx_a_markov2, tx_a_markov3,
+    tx_a_stk_follow, tx_a_stk_break, tx_a_dragon,
+    tx_a_pingpong, tx_a_pattern46,
+    tx_a_hotzone, tx_a_runlen, tx_a_bayesian,
+    tx_a_cycle, tx_a_maj7,
+]
+
+TX_WEIGHTS = {"pattern":1.15, "stat":1.0, "counter":0.95, "trend":0.88}
 
 def prediction(history):
+    """Trả về dict tương thích với code cũ: {side, conf, detail, ...}"""
     if not history or len(history) < 8:
         return {"side": "Đang chờ", "conf": 0, "detail": {}}
-    seq = [h["side"] for h in history]
-    recent12 = seq[-12:]
-    tai_w, xiu_w = _recent_weighted(recent12)
-    tot_w = tai_w + xiu_w
-    p_weighted = (tai_w / tot_w) if tot_w else 0.5
-    edge = abs(tai_w - xiu_w) / tot_w if tot_w else 0
 
-    last_side, streak = _streak_info(seq)
-    if streak <= 2: p_streak = 0.62 if last_side == "Tài" else 0.38
-    elif streak >= 7: p_streak = 0.30 if last_side == "Tài" else 0.70
-    else: p_streak = 0.52 if last_side == "Tài" else 0.48
+    # history truyền vào là list dict {side: "Tài"/"Xỉu"} → convert sang TÀI/XỈU
+    seq = []
+    for h in history:
+        s = h.get("side") if isinstance(h, dict) else h
+        if s == "Tài": seq.append("TÀI")
+        elif s == "Xỉu": seq.append("XỈU")
 
-    m = _momentum(seq, 5, 15)
-    p_momentum = 0.5 + max(-0.18, min(0.18, m))
-    p_markov = (_markov(seq, 2, 3) * 0.6) + (_markov(seq, 3, 3) * 0.4)
+    if len(seq) < 5:
+        return {"side": "Đang chờ", "conf": 0, "detail": {}}
 
-    last20 = seq[-20:]
-    p20 = last20.count("Tài") / len(last20) if last20 else 0.5
-    p_mr = 0.36 if p20 >= 0.68 else (0.64 if p20 <= 0.32 else 0.5)
+    details = []
+    score = {"TÀI": 0.0, "XỈU": 0.0}
+    votes = {"TÀI": 0, "XỈU": 0}
 
-    p_tai = (p_weighted * 0.30) + (p_streak * 0.18) + (p_momentum * 0.14) + (p_markov * 0.28) + (p_mr * 0.10)
-    side = "Tài" if p_tai >= 0.5 else "Xỉu"
-    conf_raw = max(p_tai, 1 - p_tai) * 100
-    sample_factor = min(len(recent12) / 12, 1)
-    conf = round(min(82, max(50, conf_raw + edge * 6 * sample_factor)), 1)
+    for fn in TX_ALGO_FUNCS:
+        try:
+            res = fn(seq)
+        except Exception:
+            continue
+        if not res: continue
+        pred = res.get("pred")
+        if pred not in ("TÀI","XỈU"): continue
+        w = TX_WEIGHTS.get(res.get("type","stat"), 1.0)
+        c = float(res.get("conf",0.0)) * w
+        score[pred] += c
+        votes[pred] += 1
+        details.append({
+            "fn": fn.__name__, "pred": pred,
+            "conf": round(c,4), "reason": res.get("reason"), "type": res.get("type"),
+        })
+
+    total = score["TÀI"] + score["XỈU"]
+    if total <= 0:
+        return {"side": "Đang chờ", "conf": 0, "detail": {}}
+
+    if score["TÀI"] >= score["XỈU"]:
+        final_pred = "TÀI"; final_conf = score["TÀI"]/total
+    else:
+        final_pred = "XỈU"; final_conf = score["XỈU"]/total
+
+    # Convert về "Tài"/"Xỉu" cho tương thích
+    side_vn = "Tài" if final_pred == "TÀI" else "Xỉu"
 
     return {
-        "side": side, "conf": conf,
+        "side": side_vn,
+        "conf": round(final_conf * 100, 1),
         "detail": {
-            "p_tai": round(p_tai * 100, 2), "p_weighted": round(p_weighted * 100, 2),
-            "p_streak": round(p_streak * 100, 2), "p_momentum": round(p_momentum * 100, 2),
-            "p_markov": round(p_markov * 100, 2), "p_mr": round(p_mr * 100, 2),
-            "streak": streak, "last_side": last_side,
-        }
+            "score": {k: round(v,4) for k,v in score.items()},
+            "votes": votes,
+            "algos": details,
+            "n_algos": len(details),
+        },
     }
 
-# ================== FETCH + FALLBACK ==================
+# ================== FETCH + FALLBACK (GIỮ NGUYÊN) ==================
 def fetch_and_update(bang):
     st = STATE[bang]
     with lock:
@@ -252,6 +424,7 @@ def _build_response(bang):
         "tong": p["last_total"], "du_doan": p["du_doan"], "ti_le": round(p["do_tin_cay"], 1),
         "cau": cau_str, "van_truoc": prev_status, "thoi_gian": p["thoi_gian"],
         "credit": CREDIT, "version": p["session"], "stats": _stats(bang), "error": st["error"],
+        "detail": p.get("detail", {}),
     }
 
 # ================== ROUTES API ==================
@@ -263,12 +436,12 @@ def dudoan_thuong():
 def dudoan_md5():
     return Response(json.dumps(_build_response("md5"), ensure_ascii=False, indent=2), mimetype="application/json; charset=utf-8")
 
-# ================== PWA MANIFEST & SW INLINE ==================
+# ================== PWA ==================
 @app.route("/manifest.json")
 def manifest():
     return Response(json.dumps({
-        "name": "Tài Xỉu AI Premium", "short_name": "TX AI", "start_url": "/",
-        "display": "standalone", "background_color": "#05010f", "theme_color": "#05010f",
+        "name": "Tài Xỉu AI", "short_name": "TX AI", "start_url": "/",
+        "display": "standalone", "background_color": "#F0F0F0", "theme_color": "#F0F0F0",
         "icons": [{"src": "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎲</text></svg>", "sizes": "192x192", "type": "image/svg+xml"}]
     }), mimetype="application/json")
 
@@ -276,147 +449,139 @@ def manifest():
 def sw():
     return Response("self.addEventListener('fetch', function(e) {});", mimetype="application/javascript")
 
-# ================== GIAO DIỆN HTML ==================
+# ================== GIAO DIỆN NEO BRUTALISM ==================
 HTML_TEMPLATE = r"""
 <!DOCTYPE html>
 <html lang="vi">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<title>Tài Xỉu AI • Premium</title>
-<meta name="theme-color" content="#05010f">
+<title>Tài Xỉu AI • Neo Brutalism</title>
+<meta name="theme-color" content="#F0F0F0">
 <link rel="manifest" href="/manifest.json">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@600;800;900&family=Be+Vietnam+Pro:wght@400;600;700;800&display=swap" rel="stylesheet">
 <style>
-:root{--bg1:#05010f;--bg2:#0d0620;--card:rgba(20,12,40,.65);--border:rgba(168,85,247,.25);--tai:#ff2e63;--xiu:#00e5ff;--gold:#ffd166;--ok:#22c55e;--bad:#ef4444;--txt:#e2e8f0;--dim:#8b8ba7;}
-[data-theme="light"]{--bg1:#f3f0ff;--bg2:#e0e7ff;--card:rgba(255,255,255,.75);--border:rgba(168,85,247,.25);--txt:#1e1b2e;--dim:#6b6b85;}
-*{margin:0;padding:0;box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-body{font-family:'Be Vietnam Pro',system-ui,sans-serif;background:var(--bg1);color:var(--txt);min-height:100vh;padding:18px 14px 40px;display:flex;flex-direction:column;align-items:center;overflow-x:hidden;position:relative;transition:background .4s;}
-body::before{content:'';position:fixed;inset:-20%;z-index:-2;background:radial-gradient(circle at 15% 20%, rgba(168,85,247,.35), transparent 45%),radial-gradient(circle at 85% 15%, rgba(0,229,255,.25), transparent 45%),radial-gradient(circle at 50% 90%, rgba(255,46,99,.25), transparent 50%),linear-gradient(180deg,var(--bg1),var(--bg2));filter:blur(40px);animation:auroraMove 18s ease-in-out infinite alternate;}
-@keyframes auroraMove{0%{transform:translate(0,0) scale(1)}100%{transform:translate(-3%,2%) scale(1.08)}}
-.container{width:100%;max-width:460px;position:relative;z-index:1;}
+@import url('https://fonts.googleapis.com/css2?family=Space+Mono:wght@700&display=swap');
+*{box-sizing:border-box;margin:0;padding:0;font-family:'Space Mono','Courier New',monospace;user-select:none;-webkit-user-select:none;}
+html,body{width:100%;height:100%;overflow-x:hidden;background:#F0F0F0;}
+body{padding:16px 12px 40px;display:flex;justify-content:center;}
 
-.top-controls{display:flex;justify-content:flex-end;gap:8px;margin-bottom:8px;}
-.icon-btn{width:38px;height:38px;border-radius:12px;background:rgba(255,255,255,.06);border:1px solid var(--border);display:flex;align-items:center;justify-content:center;font-size:16px;cursor:pointer;transition:.2s;backdrop-filter:blur(10px);color:var(--txt);}
-.icon-btn:hover{background:rgba(255,255,255,.12);transform:translateY(-2px)}
-.icon-btn.active{background:linear-gradient(135deg,#a855f7,#ff2e63);border-color:transparent}
+.wrap{width:100%;max-width:480px;}
 
-.brand{text-align:center;margin-bottom:16px;}
-.brand .crown{font-size:24px;filter:drop-shadow(0 0 12px var(--gold));animation:float 3s ease-in-out infinite;display:inline-block;}
-@keyframes float{50%{transform:translateY(-6px)}}
-.brand h1{font-family:'Orbitron',sans-serif;font-size:22px;font-weight:900;letter-spacing:3px;margin-top:2px;background:linear-gradient(90deg,#00e5ff 0%,#a855f7 45%,#ff2e63 100%);background-size:200% auto;-webkit-background-clip:text;-webkit-text-fill-color:transparent;background-clip:text;animation:shine 4s linear infinite;}
-@keyframes shine{to{background-position:200% center}}
-.brand p{font-size:10px;color:var(--dim);margin-top:4px;letter-spacing:1.5px;text-transform:uppercase;}
+/* HEADER */
+.brand{text-align:center;margin-bottom:14px;}
+.brand h1{font-size:22px;font-weight:900;letter-spacing:2px;text-transform:uppercase;background:#FFFF00;display:inline-block;padding:6px 14px;border:3px solid #000;box-shadow:4px 4px 0 #000;}
+.brand p{font-size:10px;color:#555;margin-top:8px;font-weight:700;letter-spacing:1px;text-transform:uppercase;}
 
-.tabs{display:flex;gap:6px;margin-bottom:14px;background:rgba(255,255,255,.04);border:1px solid var(--border);padding:6px;border-radius:16px;backdrop-filter:blur(12px);}
-.tab{flex:1;padding:11px 10px;text-align:center;border-radius:12px;font-size:13px;font-weight:800;letter-spacing:.5px;cursor:pointer;transition:.3s;color:var(--dim);user-select:none;}
-.tab.active{color:#fff;background:linear-gradient(135deg,#a855f7,#ff2e63);box-shadow:0 6px 22px rgba(168,85,247,.45);}
+/* TABS */
+.tabs{display:flex;gap:0;margin-bottom:14px;border:3px solid #000;box-shadow:4px 4px 0 #000;}
+.tab{flex:1;padding:12px 10px;text-align:center;font-size:12px;font-weight:900;letter-spacing:.5px;cursor:pointer;color:#000;background:#FFF;text-transform:uppercase;transition:.15s;}
+.tab.active{background:#00FF00;}
+.tab+.tab{border-left:3px solid #000;}
 
-.card{background:var(--card);backdrop-filter:blur(20px);border:1px solid var(--border);border-radius:24px;padding:22px 20px;margin-bottom:14px;position:relative;overflow:hidden;box-shadow:0 20px 50px rgba(0,0,0,.5), inset 0 1px 0 rgba(255,255,255,.08);}
-.card::before{content:'';position:absolute;top:0;left:-50%;width:200%;height:1px;background:linear-gradient(90deg,transparent,#00e5ff,#a855f7,#ff2e63,transparent);animation:scan 3s linear infinite;opacity:.7;}
-@keyframes scan{to{transform:translateX(50%)}}
+/* CARD */
+.card{background:#FFF;border:3px solid #000;box-shadow:6px 6px 0 #000;padding:16px;margin-bottom:14px;}
+.pred-label{font-size:10px;color:#000;text-transform:uppercase;letter-spacing:2px;text-align:center;margin-bottom:12px;font-weight:900;background:#FFFF00;display:inline-block;padding:3px 8px;border:2px solid #000;margin-left:50%;transform:translateX(-50%);}
+.pred-side{text-align:center;font-size:52px;font-weight:900;line-height:1;letter-spacing:3px;padding:8px 0;transition:.3s;}
+.pred-side.tai{color:#FF2222;text-shadow:3px 3px 0 #000;}
+.pred-side.xiu{color:#0066FF;text-shadow:3px 3px 0 #000;}
+.pred-side.waiting{font-size:18px;color:#888;letter-spacing:1px;}
 
-.pred-label{font-size:10px;color:var(--dim);text-transform:uppercase;letter-spacing:2px;text-align:center;margin-bottom:14px;font-weight:700;}
-.pred-side{text-align:center;font-family:'Orbitron',sans-serif;font-size:64px;font-weight:900;line-height:1;letter-spacing:4px;transition:.35s;}
-.pred-side.tai{color:var(--tai);text-shadow:0 0 20px rgba(255,46,99,.8),0 0 40px rgba(255,46,99,.5),0 0 80px rgba(255,46,99,.3);animation:taiPulse 1.6s ease-in-out infinite;}
-.pred-side.xiu{color:var(--xiu);text-shadow:0 0 20px rgba(0,229,255,.8),0 0 40px rgba(0,229,255,.5),0 0 80px rgba(0,229,255,.3);animation:xiuPulse 1.6s ease-in-out infinite;}
-@keyframes taiPulse{50%{text-shadow:0 0 30px rgba(255,46,99,1),0 0 60px rgba(255,46,99,.7),0 0 100px rgba(255,46,99,.5)}}
-@keyframes xiuPulse{50%{text-shadow:0 0 30px rgba(0,229,255,1),0 0 60px rgba(0,229,255,.7),0 0 100px rgba(0,229,255,.5)}}
-.pred-side.waiting{font-size:20px;color:var(--dim);letter-spacing:1px;font-family:'Be Vietnam Pro';font-weight:600;}
+.conf-wrap{display:flex;align-items:center;justify-content:center;gap:10px;margin-top:12px;}
+.conf-chip{display:inline-flex;align-items:center;gap:8px;padding:6px 12px;background:#F0F0F0;border:2px solid #000;box-shadow:2px 2px 0 #000;}
+.conf-chip .lbl{font-size:10px;color:#000;text-transform:uppercase;letter-spacing:1px;font-weight:900;}
+.conf-chip .val{font-size:14px;font-weight:900;color:#000;}
+.conf-bar{width:90px;height:8px;background:#FFF;border:2px solid #000;overflow:hidden;}
+.conf-fill{height:100%;width:0%;background:#00FF00;transition:width .5s;}
 
-.conf-wrap{display:flex;align-items:center;justify-content:center;gap:10px;margin-top:16px;}
-.conf-chip{display:inline-flex;align-items:center;gap:10px;padding:8px 16px;border-radius:999px;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.12);backdrop-filter:blur(10px);}
-.conf-chip .lbl{font-size:10px;color:var(--dim);text-transform:uppercase;letter-spacing:1px;font-weight:700;}
-.conf-chip .val{font-family:'Orbitron',sans-serif;font-size:15px;font-weight:800;color:var(--txt);}
-.conf-bar{width:90px;height:5px;border-radius:3px;background:rgba(255,255,255,.12);overflow:hidden;}
-.conf-fill{height:100%;width:0%;background:linear-gradient(90deg,#00e5ff,#a855f7,#ff2e63);border-radius:3px;transition:width .6s ease;box-shadow:0 0 12px rgba(168,85,247,.8);}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:16px;}
+.info{background:#F0F0F0;border:2px solid #000;padding:8px 10px;box-shadow:2px 2px 0 #000;}
+.info .k{font-size:9px;color:#000;text-transform:uppercase;letter-spacing:1px;font-weight:900;margin-bottom:3px;}
+.info .v{font-size:14px;font-weight:900;letter-spacing:.5px;color:#000;}
+.v.tai{color:#FF2222;}
+.v.xiu{color:#0066FF;}
+.v.ok{color:#00AA00;}
+.v.bad{color:#CC0000;}
+.info .v.small{font-size:11px;}
 
-.grid{display:grid;grid-template-columns:1fr 1fr;gap:9px;margin-top:20px;}
-.info{background:rgba(255,255,255,.035);border:1px solid rgba(255,255,255,.08);border-radius:14px;padding:11px 13px;transition:.25s;}
-.info:hover{background:rgba(255,255,255,.06);border-color:rgba(168,85,247,.35);}
-.info .k{font-size:9px;color:var(--dim);text-transform:uppercase;letter-spacing:1px;font-weight:700;margin-bottom:4px;}
-.info .v{font-size:15px;font-weight:800;font-family:'Orbitron',sans-serif;letter-spacing:.5px;}
-.v.tai{color:var(--tai);text-shadow:0 0 10px rgba(255,46,99,.5);}
-.v.xiu{color:var(--xiu);text-shadow:0 0 10px rgba(0,229,255,.5);}
-.v.ok{color:var(--ok);text-shadow:0 0 10px rgba(34,197,94,.5);}
-.v.bad{color:var(--bad);text-shadow:0 0 10px rgba(239,68,68,.5);}
-.info .v.small{font-size:11px;font-family:'Be Vietnam Pro';letter-spacing:0;}
+.cau-box{margin-top:16px;}
+.cau-title{font-size:10px;color:#000;text-transform:uppercase;letter-spacing:2px;font-weight:900;margin-bottom:8px;padding-left:8px;border-left:4px solid #000;}
+.cau-list{display:flex;flex-wrap:wrap;gap:4px;}
+.cau-cell{width:26px;height:26px;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:900;border:2px solid #000;}
+.cau-cell.t{background:#FF5555;color:#000;}
+.cau-cell.x{background:#55AAFF;color:#000;}
 
-.cau-box{margin-top:20px;}
-.cau-title{font-size:10px;color:var(--dim);text-transform:uppercase;letter-spacing:2px;font-weight:700;margin-bottom:10px;display:flex;align-items:center;gap:8px;}
-.cau-title::before{content:'';width:3px;height:12px;border-radius:2px;background:linear-gradient(180deg,#00e5ff,#a855f7);}
-.cau-list{display:flex;flex-wrap:wrap;gap:5px;}
-.cau-cell{width:26px;height:26px;border-radius:8px;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:900;font-family:'Orbitron',sans-serif;transition:.2s;}
-.cau-cell.t{background:linear-gradient(135deg,rgba(255,46,99,.25),rgba(255,46,99,.1));color:var(--tai);border:1px solid rgba(255,46,99,.5);box-shadow:0 0 10px rgba(255,46,99,.3);}
-.cau-cell.x{background:linear-gradient(135deg,rgba(0,229,255,.2),rgba(0,229,255,.08));color:var(--xiu);border:1px solid rgba(0,229,255,.5);box-shadow:0 0 10px rgba(0,229,255,.3);}
+.stats-box{margin-top:16px;padding:10px;background:#F0F0F0;border:2px solid #000;box-shadow:2px 2px 0 #000;}
+.stats-title{font-size:10px;color:#000;text-transform:uppercase;letter-spacing:2px;font-weight:900;margin-bottom:8px;padding-left:8px;border-left:4px solid #000;}
+.stats-row{display:flex;gap:6px;margin-bottom:8px;}
+.stat-pill{flex:1;text-align:center;padding:6px;background:#FFF;border:2px solid #000;box-shadow:2px 2px 0 #000;}
+.stat-pill .num{font-size:16px;font-weight:900;}
+.stat-pill .lbl{font-size:9px;color:#000;text-transform:uppercase;letter-spacing:.5px;margin-top:2px;font-weight:900;}
+.stat-pill.win .num{color:#00AA00;}
+.stat-pill.loss .num{color:#CC0000;}
+.stat-pill.rate .num{color:#FF8800;}
+.streak-badge{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;font-size:10px;font-weight:900;border:2px solid #000;margin-bottom:6px;}
+.streak-badge.win{background:#00FF00;}
+.streak-badge.loss{background:#FF5555;}
+.recent-list{display:flex;gap:3px;flex-wrap:wrap;margin-top:4px;}
+.recent-cell{width:22px;height:22px;display:flex;align-items:center;justify-content:center;font-size:10px;font-weight:900;border:2px solid #000;}
+.recent-cell.ok{background:#00FF00;}
+.recent-cell.bad{background:#FF5555;}
 
-.stats-box{margin-top:20px;padding:14px;border-radius:16px;background:rgba(255,255,255,.03);border:1px solid rgba(255,255,255,.08);}
-.stats-title{font-size:10px;color:var(--dim);text-transform:uppercase;letter-spacing:2px;font-weight:700;margin-bottom:10px;display:flex;align-items:center;gap:8px;}
-.stats-title::before{content:'';width:3px;height:12px;border-radius:2px;background:linear-gradient(180deg,#ffd166,#ff2e63);}
-.stats-row{display:flex;gap:8px;margin-bottom:10px;}
-.stat-pill{flex:1;text-align:center;padding:8px;border-radius:10px;background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.08);}
-.stat-pill .num{font-family:'Orbitron',sans-serif;font-size:18px;font-weight:800;}
-.stat-pill .lbl{font-size:9px;color:var(--dim);text-transform:uppercase;letter-spacing:.5px;margin-top:2px;font-weight:700;}
-.stat-pill.win .num{color:var(--ok);}
-.stat-pill.loss .num{color:var(--bad);}
-.stat-pill.rate .num{color:var(--gold);}
-.streak-badge{display:inline-flex;align-items:center;gap:6px;padding:5px 12px;border-radius:999px;font-size:11px;font-weight:800;margin-bottom:8px;}
-.streak-badge.win{background:rgba(34,197,94,.15);color:var(--ok);border:1px solid rgba(34,197,94,.4);}
-.streak-badge.loss{background:rgba(239,68,68,.15);color:var(--bad);border:1px solid rgba(239,68,68,.4);}
-.recent-list{display:flex;gap:4px;flex-wrap:wrap;}
-.recent-cell{width:22px;height:22px;border-radius:6px;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:900;}
-.recent-cell.ok{background:rgba(34,197,94,.2);color:var(--ok);border:1px solid rgba(34,197,94,.5);}
-.recent-cell.bad{background:rgba(239,68,68,.2);color:var(--bad);border:1px solid rgba(239,68,68,.5);}
+.copy-btn{display:flex;align-items:center;justify-content:center;gap:8px;width:100%;margin-top:14px;padding:11px;background:#FFFF00;border:3px solid #000;color:#000;font-weight:900;font-size:13px;cursor:pointer;box-shadow:4px 4px 0 #000;text-transform:uppercase;}
+.copy-btn:active{transform:translate(4px,4px);box-shadow:0 0 0 #000;}
 
-.copy-btn{display:flex;align-items:center;justify-content:center;gap:8px;width:100%;margin-top:14px;padding:12px;border-radius:14px;background:linear-gradient(135deg,rgba(168,85,247,.2),rgba(255,46,99,.2));border:1px solid rgba(168,85,247,.4);color:var(--txt);font-weight:800;font-size:13px;cursor:pointer;transition:.2s;font-family:'Be Vietnam Pro';}
-.copy-btn:hover{background:linear-gradient(135deg,rgba(168,85,247,.35),rgba(255,46,99,.35));transform:translateY(-1px);}
-.copy-btn:active{transform:scale(.98);}
+.err{background:#FF5555;border:3px solid #000;color:#000;padding:10px 14px;font-size:12px;margin-bottom:12px;font-weight:900;box-shadow:4px 4px 0 #000;text-transform:uppercase;}
+.foot{text-align:center;font-size:11px;color:#555;margin-top:14px;font-weight:700;}
+.dot{display:inline-block;width:8px;height:8px;background:#00AA00;border:2px solid #000;margin-right:6px;vertical-align:middle;}
+.credit{margin-top:8px;font-size:11px;color:#000;font-weight:900;background:#FFFF00;display:inline-block;padding:3px 10px;border:2px solid #000;box-shadow:2px 2px 0 #000;}
 
-.err{background:rgba(239,68,68,.12);border:1px solid rgba(239,68,68,.4);color:#fca5a5;padding:11px 14px;border-radius:12px;font-size:12px;margin-bottom:12px;font-weight:600;}
-.foot{text-align:center;font-size:11px;color:var(--dim);margin-top:10px;line-height:1.8;}
-.dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--ok);margin-right:6px;vertical-align:middle;box-shadow:0 0 10px var(--ok);animation:blink 1.4s infinite;}
-@keyframes blink{50%{opacity:.25;box-shadow:0 0 2px var(--ok)}}
-.credit{margin-top:8px;font-size:11px;color:var(--gold);letter-spacing:.5px;font-weight:700;text-shadow:0 0 10px rgba(255,209,102,.4);}
-
-.toast{position:fixed;bottom:24px;left:50%;transform:translateX(-50%) translateY(80px);background:rgba(20,12,40,.95);backdrop-filter:blur(20px);border:1px solid rgba(168,85,247,.4);color:#fff;padding:12px 22px;border-radius:14px;font-size:13px;font-weight:700;box-shadow:0 10px 30px rgba(0,0,0,.5);opacity:0;transition:.35s;z-index:9999;pointer-events:none;}
+.toast{position:fixed;bottom:24px;left:50%;transform:translateX(-50%) translateY(80px);background:#000;color:#FFFF00;padding:12px 20px;border:3px solid #FFFF00;font-size:13px;font-weight:900;box-shadow:4px 4px 0 #FFFF00;opacity:0;transition:.3s;z-index:9999;pointer-events:none;text-transform:uppercase;max-width:90%;}
 .toast.show{opacity:1;transform:translateX(-50%) translateY(0);}
+
+/* MENU MODAL */
+.modal-overlay{position:fixed;inset:0;background:rgba(0,0,0,.85);z-index:10001;display:none;justify-content:center;align-items:center;padding:14px;}
+.modal-overlay.active{display:flex;}
+.modal-box{width:100%;max-width:480px;background:#FFF;border:4px solid #000;padding:16px;box-shadow:8px 8px 0 #FF00FF;max-height:85vh;display:flex;flex-direction:column;}
+.modal-header{display:flex;justify-content:space-between;align-items:center;font-weight:900;font-size:15px;text-transform:uppercase;margin-bottom:12px;border-bottom:3px solid #000;padding-bottom:8px;}
+.close-btn{cursor:pointer;font-size:22px;font-weight:900;}
+.close-btn:hover{color:#FF00FF;}
+
+.detail-item{padding:7px 4px;border-bottom:1px dashed #000;display:flex;justify-content:space-between;align-items:center;font-size:11px;font-weight:800;}
+.detail-item:last-child{border-bottom:none;}
+.d-pred{padding:2px 6px;border:2px solid #000;font-size:10px;font-weight:900;}
+.d-pred.t{background:#FF5555;}
+.d-pred.x{background:#55AAFF;}
+.d-type{font-size:9px;color:#555;font-weight:700;}
 </style>
 </head>
 <body>
-<div class="container">
-  <div class="top-controls">
-    <button class="icon-btn" id="soundBtn" onclick="toggleSound()" title="Âm thanh">🔊</button>
-    <button class="icon-btn" id="notifBtn" onclick="toggleNotif()" title="Thông báo">🔔</button>
-    <button class="icon-btn" id="themeBtn" onclick="toggleTheme()" title="Sáng/Tối">🌙</button>
-  </div>
+<div class="wrap">
 
   <div class="brand">
-    <div class="crown">👑</div>
-    <h1>TÀI XỈU AI</h1>
-    <p>Premium Prediction System v3.0</p>
+    <h1>🎲 TÀI XỈU AI</h1>
+    <p>Neo Brutalism Edition</p>
   </div>
 
   <div class="tabs">
-    <div class="tab active" data-bang="thuong" onclick="switchTab('thuong')">🎯 BÀN THƯỜNG</div>
-    <div class="tab" data-bang="md5" onclick="switchTab('md5')">💎 BÀN MD5</div>
+    <div class="tab active" data-bang="thuong" onclick="switchTab('thuong')">🎯 THƯỜNG</div>
+    <div class="tab" data-bang="md5" onclick="switchTab('md5')">💎 MD5</div>
   </div>
 
   <div id="errorBox"></div>
 
   <div class="card">
-    <div class="pred-label">▸ Dự Đoán Phiên Tiếp Theo ◂</div>
+    <div class="pred-label">▸ Dự Đoán Phiên Tiếp ◂</div>
     <div id="predSide" class="pred-side waiting">Đang tải...</div>
     <div class="conf-wrap" id="confWrap" style="display:none">
       <div class="conf-chip">
-        <span class="lbl">Độ tin cậy</span>
+        <span class="lbl">Tin cậy</span>
         <div class="conf-bar"><div class="conf-fill" id="confFill"></div></div>
         <span class="val" id="confVal">0%</span>
       </div>
     </div>
 
     <div class="grid">
-      <div class="info"><div class="k">Phiên dự đoán</div><div class="v" id="phien">--</div></div>
+      <div class="info"><div class="k">Phiên</div><div class="v" id="phien">--</div></div>
       <div class="info"><div class="k">Kết quả trước</div><div class="v" id="ketqua">--</div></div>
       <div class="info"><div class="k">Xúc xắc</div><div class="v" id="xucxac">--</div></div>
       <div class="info"><div class="k">Tổng điểm</div><div class="v" id="tong">--</div></div>
@@ -425,29 +590,40 @@ body::before{content:'';position:fixed;inset:-20%;z-index:-2;background:radial-g
     </div>
 
     <div class="cau-box">
-      <div class="cau-title">Cầu 20 phiên gần nhất</div>
+      <div class="cau-title">CẦU 20 PHIÊN</div>
       <div class="cau-list" id="cauList"></div>
     </div>
 
     <div class="stats-box">
-      <div class="stats-title">Thống kê thuật toán</div>
+      <div class="stats-title">THỐNG KÊ</div>
       <div class="stats-row">
         <div class="stat-pill win"><div class="num" id="stWin">0</div><div class="lbl">Thắng</div></div>
         <div class="stat-pill loss"><div class="num" id="stLoss">0</div><div class="lbl">Thua</div></div>
         <div class="stat-pill rate"><div class="num" id="stRate">0%</div><div class="lbl">Tỉ lệ</div></div>
       </div>
-      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;">
         <div id="stStreak" class="streak-badge" style="display:none"></div>
         <div class="recent-list" id="stRecent"></div>
       </div>
     </div>
 
-    <button class="copy-btn" onclick="copyResult()">📋 Copy Kết Quả Nhanh</button>
+    <button class="copy-btn" onclick="copyResult()">📋 Copy Kết Quả</button>
+    <button class="copy-btn" onclick="openDetail()" style="background:#FF00FF;margin-top:8px;">🧠 Chi Tiết AI</button>
   </div>
 
   <div class="foot">
-    <div><span class="dot"></span>Hệ thống hoạt động • Auto 1s</div>
+    <div><span class="dot"></span>Auto 1s</div>
     <div class="credit" id="credit"></div>
+  </div>
+</div>
+
+<div class="modal-overlay" id="detail-modal">
+  <div class="modal-box">
+    <div class="modal-header">
+      <span>🧠 Chi Tiết AI</span>
+      <span class="close-btn" onclick="closeModals()">✕</span>
+    </div>
+    <div style="overflow-y:auto;flex:1;" id="detailContent"></div>
   </div>
 </div>
 
@@ -456,79 +632,6 @@ body::before{content:'';position:fixed;inset:-20%;z-index:-2;background:radial-g
 <script>
 let currentBang = 'thuong';
 let lastPhiens = {'thuong': null, 'md5': null};
-let soundOn = localStorage.getItem('tx_sound') !== 'false';
-let theme = localStorage.getItem('tx_theme') || 'dark';
-
-// Audio Context setup
-let audioCtx;
-function playSound(type) {
-  if (!soundOn) return;
-  try {
-    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-    if (audioCtx.state === 'suspended') audioCtx.resume();
-    
-    const osc = audioCtx.createOscillator();
-    const gain = audioCtx.createGain();
-    osc.connect(gain); gain.connect(audioCtx.destination);
-    
-    if (type === 'new') {
-      osc.type = 'sine'; osc.frequency.setValueAtTime(880, audioCtx.currentTime);
-      osc.frequency.exponentialRampToValueAtTime(1200, audioCtx.currentTime + 0.1);
-      gain.gain.setValueAtTime(0.1, audioCtx.currentTime);
-      gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.1);
-      osc.start(); osc.stop(audioCtx.currentTime + 0.1);
-    } else if (type === 'win') {
-      osc.type = 'triangle'; osc.frequency.setValueAtTime(600, audioCtx.currentTime);
-      osc.frequency.setValueAtTime(800, audioCtx.currentTime + 0.1);
-      osc.frequency.setValueAtTime(1000, audioCtx.currentTime + 0.2);
-      gain.gain.setValueAtTime(0.1, audioCtx.currentTime);
-      gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.3);
-      osc.start(); osc.stop(audioCtx.currentTime + 0.3);
-    }
-  } catch(e) {}
-}
-
-// Setup UI state
-function updateUIState() {
-  document.getElementById('soundBtn').textContent = soundOn ? '🔊' : '🔇';
-  document.getElementById('soundBtn').classList.toggle('active', soundOn);
-  document.documentElement.setAttribute('data-theme', theme);
-  document.getElementById('themeBtn').textContent = theme === 'dark' ? '🌙' : '☀️';
-}
-updateUIState();
-
-function toggleSound() {
-  soundOn = !soundOn;
-  localStorage.setItem('tx_sound', soundOn);
-  updateUIState();
-  if (soundOn) playSound('new');
-}
-function toggleTheme() {
-  theme = theme === 'dark' ? 'light' : 'dark';
-  localStorage.setItem('tx_theme', theme);
-  updateUIState();
-}
-function toggleNotif() {
-  if (!("Notification" in window)) {
-    showToast("Trình duyệt không hỗ trợ thông báo"); return;
-  }
-  if (Notification.permission === "granted") {
-    showToast("Thông báo đã bật sẵn sàng!");
-    document.getElementById('notifBtn').classList.add('active');
-  } else if (Notification.permission !== "denied") {
-    Notification.requestPermission().then(p => {
-      if (p === "granted") {
-        document.getElementById('notifBtn').classList.add('active');
-        showToast("Đã bật thông báo đẩy!");
-      }
-    });
-  } else {
-    showToast("Bạn đã chặn thông báo trên trình duyệt");
-  }
-}
-if ("Notification" in window && Notification.permission === "granted") {
-  document.getElementById('notifBtn').classList.add('active');
-}
 
 function showToast(msg) {
   const t = document.getElementById('toast');
@@ -536,19 +639,9 @@ function showToast(msg) {
   t.classList.add('show');
   setTimeout(() => t.classList.remove('show'), 2500);
 }
-
-// Copy function
-function copyResult() {
-  const p = document.getElementById('predSide').textContent;
-  const ph = document.getElementById('phien').textContent;
-  const conf = document.getElementById('confVal').textContent;
-  if (p === 'Đang tải...' || p === 'Đang chờ...') return;
-  const text = `Phiên ${ph} | ${p} | Độ tin cậy: ${conf} | Bàn: ${currentBang.toUpperCase()}`;
-  navigator.clipboard.writeText(text).then(() => {
-    showToast('✅ Đã copy: ' + text);
-  });
+function closeModals() {
+  document.querySelectorAll('.modal-overlay').forEach(m => m.classList.remove('active'));
 }
-
 function switchTab(bang) {
   if (bang === currentBang) return;
   currentBang = bang;
@@ -559,6 +652,60 @@ function switchTab(bang) {
   document.getElementById('confWrap').style.display = 'none';
   fetchData();
 }
+function copyResult() {
+  const p = document.getElementById('predSide').textContent;
+  const ph = document.getElementById('phien').textContent;
+  const conf = document.getElementById('confVal').textContent;
+  if (p === 'Đang tải...' || p === 'Đang chờ...') return;
+  const text = `Phiên ${ph} | ${p} | Tin cậy: ${conf} | Bàn: ${currentBang.toUpperCase()}`;
+  navigator.clipboard.writeText(text).then(() => showToast('✅ Đã copy: ' + text));
+}
+
+let lastDetail = null;
+function openDetail() {
+  document.getElementById('detail-modal').classList.add('active');
+  renderDetail();
+}
+function renderDetail() {
+  const el = document.getElementById('detailContent');
+  if (!lastDetail || !lastDetail.detail) {
+    el.innerHTML = '<div style="padding:14px;text-align:center;font-weight:800;">Chưa có dữ liệu chi tiết</div>';
+    return;
+  }
+  const det = lastDetail.detail;
+  const algos = det.algos || [];
+  const score = det.score || {};
+  const votes = det.votes || {};
+
+  let html = `
+    <div style="padding:10px;background:#FFFF00;border:2px solid #000;margin-bottom:10px;box-shadow:2px 2px 0 #000;">
+      <div style="font-weight:900;font-size:12px;text-transform:uppercase;">KẾT QUẢ ENSEMBLE</div>
+      <div style="margin-top:6px;font-size:11px;font-weight:800;">
+        Score: TÀI ${(score['TÀI']||0).toFixed(2)} | XỈU ${(score['XỈU']||0).toFixed(2)}
+      </div>
+      <div style="margin-top:4px;font-size:11px;font-weight:800;">
+        Votes: TÀI ${votes['TÀI']||0} | XỈU ${votes['XỈU']||0}
+      </div>
+    </div>
+    <div style="font-weight:900;font-size:11px;margin-bottom:6px;">CHI TIẾT ${algos.length} THUẬT TOÁN</div>`;
+
+  algos.forEach((d, i) => {
+    const cls = d.pred === 'TÀI' ? 't' : 'x';
+    html += `
+      <div class="detail-item">
+        <div style="flex:1;">
+          <div style="font-weight:900;font-size:11px;">${i+1}. ${d.fn || ''}</div>
+          <div class="d-type">${d.reason || ''} · ${d.type || ''}</div>
+        </div>
+        <div style="text-align:right;">
+          <span class="d-pred ${cls}">${d.pred}</span>
+          <div style="font-size:9px;color:#555;margin-top:2px;">${(d.conf||0).toFixed(3)}</div>
+        </div>
+      </div>`;
+  });
+
+  el.innerHTML = html;
+}
 
 async function fetchData() {
   const url = currentBang === 'md5' ? '/dudoan/md5' : '/dudoan';
@@ -567,7 +714,7 @@ async function fetchData() {
     const d = await r.json();
     render(d);
   } catch(e) {
-    document.getElementById('errorBox').innerHTML = '<div class="err">⚠️ Không kết nối được server</div>';
+    document.getElementById('errorBox').innerHTML = '<div class="err">⚠️ Không kết nối server</div>';
   }
 }
 
@@ -580,24 +727,13 @@ function render(d) {
     p.textContent = d.message || 'Đang chờ dữ liệu...';
     return;
   }
+  lastDetail = d;
 
-  // Detect new session
   if (lastPhiens[currentBang] !== null && lastPhiens[currentBang] !== d.phien) {
-    playSound('new');
-    if (d.van_truoc === 'ĐÚNG') {
-      playSound('win');
-      showToast('🎉 Chúc mừng! Ván trước dự đoán ĐÚNG');
-    }
-    if ("Notification" in window && Notification.permission === "granted" && document.hidden) {
-      new Notification("Tài Xỉu AI - Phiên mới " + d.phien, {
-        body: `Dự đoán: ${d.du_doan} | Tin cậy: ${d.ti_le}%`,
-        icon: 'data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><text y=".9em" font-size="90">🎲</text></svg>'
-      });
-    }
+    if (d.van_truoc === 'ĐÚNG') showToast('🎉 Ván trước ĐÚNG!');
   }
   lastPhiens[currentBang] = d.phien;
 
-  // Main prediction
   const p = document.getElementById('predSide');
   p.textContent = d.du_doan === 'TAI' ? 'TÀI' : 'XỈU';
   p.className = 'pred-side ' + (d.du_doan === 'TAI' ? 'tai' : 'xiu');
@@ -621,35 +757,34 @@ function render(d) {
   document.getElementById('thoigian').textContent = (d.thoi_gian || '--').split(' • ')[0];
   document.getElementById('credit').textContent = '👑 ' + (d.credit || '');
 
-  const cauStr = d.cau || '';
-  document.getElementById('cauList').innerHTML = cauStr.split('').map(c =>
+  document.getElementById('cauList').innerHTML = (d.cau || '').split('').map(c =>
     `<div class="cau-cell ${c === 'T' ? 't' : 'x'}">${c}</div>`
   ).join('');
 
-  // Stats
   if (d.stats) {
     document.getElementById('stWin').textContent = d.stats.win || 0;
     document.getElementById('stLoss').textContent = d.stats.loss || 0;
     document.getElementById('stRate').textContent = (d.stats.rate || 0) + '%';
-    
+
     const stStreak = document.getElementById('stStreak');
     if (d.stats.streak_type && d.stats.streak_len > 0) {
       stStreak.style.display = 'inline-flex';
       stStreak.className = `streak-badge ${d.stats.streak_type}`;
-      stStreak.textContent = d.stats.streak_type === 'win' 
-        ? `🔥 Chuỗi thắng: ${d.stats.streak_len}` 
-        : `❄️ Chuỗi thua: ${d.stats.streak_len}`;
+      stStreak.textContent = d.stats.streak_type === 'win'
+        ? `🔥 Thắng ${d.stats.streak_len}`
+        : `❄️ Thua ${d.stats.streak_len}`;
     } else {
       stStreak.style.display = 'none';
     }
 
     document.getElementById('stRecent').innerHTML = (d.stats.recent || []).map(r =>
-      `<div class="recent-cell ${r ? 'ok' : 'bad'}">${r ? '✅' : '❌'}</div>`
+      `<div class="recent-cell ${r ? 'ok' : 'bad'}">${r ? '✓' : '✕'}</div>`
     ).join('');
   }
+
+  if (document.getElementById('detail-modal').classList.contains('active')) renderDetail();
 }
 
-// PWA Setup
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => navigator.serviceWorker.register('/sw.js').catch(()=>{}));
 }
