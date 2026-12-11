@@ -619,7 +619,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<title>Tài Xỉu AI • HitClub Neo Brutalism</title>
+<title>Tài Xỉu AI • Lc79 Neo Brutalism</title>
 <meta name="theme-color" content="#F0F0F0">
 <link rel="manifest" href="/manifest.json">
 <style>
@@ -716,7 +716,7 @@ body{padding:16px 12px 44px;display:flex;justify-content:center;}
 <div class="wrap">
 
   <div class="brand">
-    <h1>🎲 TÀI XỈU AI • HITCLUB</h1>
+    <h1>🎲 TÀI XỈU AI • LC79</h1>
     <p>12-Algo Fast-Decay Precision</p>
   </div>
 
