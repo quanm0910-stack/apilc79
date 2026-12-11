@@ -35,8 +35,8 @@ MD5_UPSTREAM = os.environ.get(
     "https://apihitclubhihi.onrender.com/api/hitclub/md5",
 )
 CREDIT = os.environ.get("API_CREDIT", "@Joyboy36vn")
-TARGET_SESSIONS = max(20, min(int(os.environ.get("TX_TARGET_SESSIONS", "400")), 2000))
-CACHE_TTL = float(os.environ.get("TX_CACHE_TTL", "3"))
+TARGET_SESSIONS = max(20, min(int(os.environ.get("TX_TARGET_SESSIONS", "1000")), 3000))
+CACHE_TTL = float(os.environ.get("TX_CACHE_TTL", "2.5"))
 HTTP_TIMEOUT = float(os.environ.get("TX_HTTP_TIMEOUT", "20"))
 HTTP_RETRIES = int(os.environ.get("TX_HTTP_RETRIES", "2"))
 REVERSE_MODE = os.environ.get("REVERSE_MODE", "0").strip() in ("1", "true", "True")
@@ -122,7 +122,7 @@ def _ema_fast_decay(bits: List[int], half_life: float) -> List[float]:
 
 
 def algo_1_markov(hist: List[str]) -> int:
-    if len(hist) < 5:
+    if len(hist) < 2:
         return 0
     cur = 1 if hist[-1] == "T" else 0
     trans = {0: [0, 0], 1: [0, 0]}
@@ -137,7 +137,7 @@ def algo_1_markov(hist: List[str]) -> int:
 
 
 def algo_2_ema(hist: List[str]) -> int:
-    if len(hist) < 10:
+    if len(hist) < 3:
         return 0
     bits = _to_bits(hist)
     fast = _ema_fast_decay(bits, 5)[-1]
@@ -146,10 +146,11 @@ def algo_2_ema(hist: List[str]) -> int:
 
 
 def algo_3_rsi(hist: List[str], period: int = 14) -> int:
-    if len(hist) < period + 1:
+    if len(hist) < 3:
         return 0
+    w = min(period, len(hist) - 1)
     bits = _to_bits(hist)
-    d = np.diff(np.array(bits[-(period + 1):], dtype=float))
+    d = np.diff(np.array(bits[-(w + 1):], dtype=float))
     gain = float(np.mean(np.clip(d, 0, None)))
     loss = float(-np.mean(np.clip(d, None, 0)))
     if loss == 0:
@@ -174,14 +175,19 @@ def algo_4_streak(hist: List[str]) -> int:
 
 
 def algo_5_parity(hist: List[str]) -> int:
-    if len(hist) < 6:
+    if len(hist) < 4:
         return 0
-    par = _to_bits(hist[-6:])
-    return 1 if sum(par) >= 4 else (-1 if sum(par) <= 2 else 0)
+    sub = _to_bits(hist[-6:])
+    half = len(sub) / 2.0
+    if sum(sub) > half + 0.5:
+        return 1
+    if sum(sub) < half - 0.5:
+        return -1
+    return 0
 
 
 def algo_6_slope(hist: List[str]) -> int:
-    if len(hist) < 10:
+    if len(hist) < 4:
         return 0
     bits = np.array(_to_bits(hist[-10:]), dtype=float)
     x = np.arange(len(bits), dtype=float)
@@ -190,14 +196,14 @@ def algo_6_slope(hist: List[str]) -> int:
 
 
 def algo_7_volatility(hist: List[str]) -> int:
-    if len(hist) < 10:
+    if len(hist) < 4:
         return 0
     bits = _to_bits(hist[-10:])
     return 1 if float(np.std(bits)) > 0.45 else -1
 
 
 def algo_8_mode(hist: List[str]) -> int:
-    if len(hist) < 20:
+    if len(hist) < 3:
         return 0
     vals, counts = np.unique(_to_bits(hist[-20:]), return_counts=True)
     mode = int(vals[int(np.argmax(counts))])
@@ -205,7 +211,7 @@ def algo_8_mode(hist: List[str]) -> int:
 
 
 def algo_9_quantile(hist: List[str]) -> int:
-    if len(hist) < 20:
+    if len(hist) < 4:
         return 0
     bits = _to_bits(hist[-20:])
     cur = bits[-1]
@@ -214,22 +220,23 @@ def algo_9_quantile(hist: List[str]) -> int:
 
 
 def algo_10_momentum(hist: List[str]) -> int:
-    if len(hist) < 6:
+    if len(hist) < 4:
         return 0
     bits = _to_bits(hist)
-    m = bits[-1] - bits[-6]
+    idx = max(0, len(bits) - 6)
+    m = bits[-1] - bits[idx]
     return 1 if m > 0 else (-1 if m < 0 else 0)
 
 
 def algo_11_ratio(hist: List[str]) -> int:
-    if len(hist) < 12:
+    if len(hist) < 4:
         return 0
     ratio = float(np.mean(_to_bits(hist[-12:])))
     return 1 if ratio < 0.4 else (-1 if ratio > 0.6 else 0)
 
 
 def algo_12_ewma_precision(hist: List[str]) -> int:
-    if len(hist) < 5:
+    if len(hist) < 2:
         return 0
     bits = np.array(_to_bits(hist), dtype=float)
     n = len(bits)
@@ -258,10 +265,13 @@ ALGO_12 = [
 ]
 
 
-def predict_fast_decay(hist: List[str]) -> Tuple[Optional[str], float, List[Dict[str, Any]]]:
+def predict_fast_decay(
+    hist: List[str],
+    min_required: Optional[int] = None,
+) -> Tuple[Optional[str], float, List[Dict[str, Any]]]:
     """Trả (pred 'T'/'X'/None, confidence %, chi_tiet_12_algo)."""
-    min_h = min(FDA["min_hist"], max(6, len(hist)))
-    if len(hist) < min_h:
+    req = 1 if min_required is None else min_required
+    if len(hist) < req:
         return (None, 0.0, [])
 
     votes = np.array([fn(hist) for _, fn in ALGO_12], dtype=float)
@@ -294,11 +304,11 @@ def predict_fast_decay(hist: List[str]) -> Tuple[Optional[str], float, List[Dict
 
 
 # ═══════════════════════════════════════════════════════
-# PARSE & FETCH UPSTREAM
+# PARSE, MERGE LỊCH SỬ TÍCH LŨY & FETCH UPSTREAM
 # ═══════════════════════════════════════════════════════
 _cache: Dict[str, Dict[str, Any]] = {
-    "hu": {"rows": None, "ts": 0.0},
-    "md5": {"rows": None, "ts": 0.0},
+    "hu": {"rows": [], "by_id": {}, "ts": 0.0},
+    "md5": {"rows": [], "by_id": {}, "ts": 0.0},
 }
 
 BROWSER_HEADERS = {
@@ -351,31 +361,25 @@ def _parse_phien(raw_id: Any, idx: int) -> Any:
 
 def _extract_rows(payload: Any) -> List[Dict[str, Any]]:
     items: List[Dict[str, Any]] = []
-    if isinstance(payload, list):
-        items = [x for x in payload if isinstance(x, dict)]
-    elif isinstance(payload, dict):
-        for k in ("list", "data", "history", "items", "records", "sessions"):
-            if isinstance(payload.get(k), list):
-                items = [x for x in payload[k] if isinstance(x, dict)]
-                break
-        if not items:
-            def _walk(o: Any):
-                if isinstance(o, dict):
-                    items.append(o)
-                    for v in o.values():
-                        _walk(v)
-                elif isinstance(o, list):
-                    for v in o:
-                        _walk(v)
-            _walk(payload)
+
+    def _walk(o: Any):
+        if isinstance(o, dict):
+            items.append(o)
+            for v in o.values():
+                _walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                _walk(v)
+
+    _walk(payload)
 
     rows: List[Dict[str, Any]] = []
     for idx, it in enumerate(items):
-        raw_res = _pick(it, ("ket_qua", "ketqua", "resultTruyenThong", "result", "kq", "tx", "taixiu"))
+        raw_res = _pick(it, ("ket_qua", "ketqua", "resultTruyenThong", "result", "kq", "tx", "taixiu", "side"))
         tx = _norm_tx(raw_res)
 
         dices: List[int] = []
-        raw_dice = _pick(it, ("xuc_xac", "xucxac", "dice", "dices", "xx"))
+        raw_dice = _pick(it, ("xuc_xac", "xucxac", "dice", "dices", "xx", "dices_result"))
         if isinstance(raw_dice, (list, tuple)):
             for x in raw_dice[:3]:
                 try:
@@ -403,7 +407,7 @@ def _extract_rows(payload: Any) -> List[Dict[str, Any]]:
             if vals:
                 dices = vals
 
-        raw_tot = _pick(it, ("tong", "total", "point", "diem", "sum"))
+        raw_tot = _pick(it, ("tong", "total", "point", "diem", "sum", "score"))
         tot: Optional[int] = None
         if raw_tot is not None:
             try:
@@ -419,7 +423,7 @@ def _extract_rows(payload: Any) -> List[Dict[str, Any]]:
             continue
 
         pid = _parse_phien(
-            _pick(it, ("phien", "id", "session", "sessionId", "session_id", "round", "issue")),
+            _pick(it, ("phien", "id", "session", "sessionId", "session_id", "round", "issue", "ky")),
             idx,
         )
         d1 = dices[0] if len(dices) >= 1 else None
@@ -427,7 +431,7 @@ def _extract_rows(payload: Any) -> List[Dict[str, Any]]:
         d3 = dices[2] if len(dices) >= 3 else None
         chi_tiet = f"{d1}-{d2}-{d3}" if (d1 is not None and d2 is not None and d3 is not None) else ""
         ket_qua_label = "Tài" if tx == "T" else "Xỉu"
-        thoi_gian = str(_pick(it, ("thoi_gian", "thoigian", "time", "created_at", "timestamp")) or "")
+        thoi_gian = str(_pick(it, ("thoi_gian", "thoigian", "time", "created_at", "timestamp", "date")) or "")
 
         rows.append({
             "phien": pid,
@@ -461,29 +465,39 @@ def _fetch(channel: str, force: bool = False) -> Optional[List[Dict[str, Any]]]:
     slot = _cache[channel]
     now = time.time()
 
-    if not force and slot["rows"] is not None and (now - slot["ts"]) < CACHE_TTL:
+    if not force and slot["rows"] and (now - slot["ts"]) < CACHE_TTL:
         return slot["rows"]
 
     if not url:
-        return slot["rows"]
+        return slot["rows"] or None
 
     for attempt in range(1, HTTP_RETRIES + 1):
         try:
             resp = requests.get(url, headers=BROWSER_HEADERS, timeout=HTTP_TIMEOUT)
             resp.raise_for_status()
-            rows = _extract_rows(resp.json())
-            if rows:
-                if len(rows) > TARGET_SESSIONS:
-                    rows = rows[-TARGET_SESSIONS:]
-                slot["rows"] = rows
+            fresh_rows = _extract_rows(resp.json())
+            if fresh_rows:
+                by_id: Dict[str, Dict[str, Any]] = slot["by_id"]
+                for r in fresh_rows:
+                    by_id[str(r["phien"])] = r
+
+                merged = list(by_id.values())
+                if all(isinstance(r["phien"], int) for r in merged):
+                    merged.sort(key=lambda r: r["phien"])
+
+                if len(merged) > TARGET_SESSIONS:
+                    merged = merged[-TARGET_SESSIONS:]
+                    slot["by_id"] = {str(r["phien"]): r for r in merged}
+
+                slot["rows"] = merged
                 slot["ts"] = now
-                return rows
+                return merged
         except Exception as exc:
             log.warning("[%s] attempt %d failed: %s", channel, attempt, type(exc).__name__)
             if attempt < HTTP_RETRIES:
                 time.sleep(0.5 * attempt)
 
-    return slot["rows"]
+    return slot["rows"] or None
 
 
 # ═══════════════════════════════════════════════════════
@@ -499,7 +513,7 @@ def _next_phien(phien_val: Any) -> Any:
 def _build_predict(rows: List[Dict[str, Any]], include_algos: bool = False) -> Dict[str, Any]:
     last = rows[-1]
     seq = [r["tx"] for r in rows]
-    pred_tx, ti_le, algos = predict_fast_decay(seq)
+    pred_tx, ti_le, algos = predict_fast_decay(seq, min_required=1)
     if pred_tx is None:
         pred_tx = "T" if seq.count("T") >= seq.count("X") else "X"
         ti_le = 50.0
@@ -521,15 +535,20 @@ def _build_predict(rows: List[Dict[str, Any]], include_algos: bool = False) -> D
 
 def _build_thongke(rows: List[Dict[str, Any]], pred_now: Dict[str, Any]) -> Dict[str, Any]:
     seq = [r["tx"] for r in rows]
-    start_idx = max(1, min(FDA["min_hist"], len(seq) - 1))
+    if len(seq) <= 3:
+        warmup = 1
+    elif len(seq) < 12:
+        warmup = 2
+    else:
+        warmup = min(15, max(5, len(seq) // 3))
 
     dung = 0
     sai = 0
     evals: List[Dict[str, Any]] = []
 
-    for i in range(start_idx, len(seq)):
+    for i in range(warmup, len(seq)):
         sub = seq[:i]
-        p_tx, conf, _ = predict_fast_decay(sub)
+        p_tx, conf, _ = predict_fast_decay(sub, min_required=1)
         if p_tx is None:
             continue
         actual_tx = seq[i]
@@ -593,7 +612,7 @@ def _build_history(rows: List[Dict[str, Any]], limit_raw: Optional[str] = None) 
 
 
 # ═══════════════════════════════════════════════════════
-# GIAO DIỆN HTML NEO BRUTALISM (TỪ app (2).py)
+# GIAO DIỆN HTML NEO BRUTALISM
 # ═══════════════════════════════════════════════════════
 HTML_TEMPLATE = r"""<!DOCTYPE html>
 <html lang="vi">
@@ -734,7 +753,7 @@ body{padding:16px 12px 44px;display:flex;justify-content:center;}
     </div>
 
     <div class="stats-box">
-      <div class="stats-title">THỐNG KÊ BACKTEST</div>
+      <div class="stats-title">THỐNG KÊ BACKTEST (<span id="stTotal">0</span> PHIÊN)</div>
       <div class="stats-row">
         <div class="stat-pill win"><div class="num" id="stWin">0</div><div class="lbl">Đúng</div></div>
         <div class="stat-pill loss"><div class="num" id="stLoss">0</div><div class="lbl">Sai</div></div>
@@ -894,6 +913,7 @@ function render(d, tk) {
   ).join('');
 
   if (tk && typeof tk.dung === 'number') {
+    document.getElementById('stTotal').textContent = tk.tong_phien || 0;
     document.getElementById('stWin').textContent = tk.dung;
     document.getElementById('stLoss').textContent = tk.sai;
     document.getElementById('stRate').textContent = tk.ty_le_dung + '%';
