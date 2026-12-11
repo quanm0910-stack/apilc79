@@ -1,15 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-HitClub Hũ + MD5 API & Giao diện Neo Brutalism
-Thuật toán: 12-Algo Fast-Decay Precision (từ c17.py)
-Routes:
-  - GET /                : Giao diện HTML Neo Brutalism (Tab HŨ / MD5)
-  - GET /api/hu          : JSON dự đoán Hũ
-  - GET /api/hu/thongke  : JSON thống kê Hũ
-  - GET /api/hu/history  : JSON lịch sử Hũ
-  - GET /api/md5         : JSON dự đoán MD5
-  - GET /api/md5/thongke : JSON thống kê MD5
-  - GET /api/md5/history : JSON lịch sử MD5
+LC79 Hũ + MD5 API & Giao diện Neo Brutalism
+Thuật toán: 12-Algo Fast-Decay Precision
 """
 
 import json
@@ -24,16 +16,10 @@ import requests
 from flask import Flask, Response, render_template_string, request
 
 # ═══════════════════════════════════════════════════════
-# CẤU HÌNH UPSTREAM & SERVER
+# CẤU HÌNH UPSTREAM & SERVER (LC79)
 # ═══════════════════════════════════════════════════════
-HU_UPSTREAM = os.environ.get(
-    "HITCLUB_HU_UPSTREAM",
-    "https://apihitclubhihi.onrender.com/api/hitclub/hu",
-)
-MD5_UPSTREAM = os.environ.get(
-    "HITCLUB_MD5_UPSTREAM",
-    "https://apihitclubhihi.onrender.com/api/hitclub/md5",
-)
+LC79_HU_UPSTREAM = os.environ.get("LC79_HU_UPSTREAM", "").strip()
+LC79_MD5_UPSTREAM = os.environ.get("LC79_MD5_UPSTREAM", "").strip()
 CREDIT = os.environ.get("API_CREDIT", "@Joyboy36vn")
 TARGET_SESSIONS = max(20, min(int(os.environ.get("TX_TARGET_SESSIONS", "1000")), 3000))
 CACHE_TTL = float(os.environ.get("TX_CACHE_TTL", "2.5"))
@@ -53,7 +39,7 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
 )
-log = logging.getLogger("hitclub-fda12-ui")
+log = logging.getLogger("lc79-fda12-ui")
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -77,8 +63,8 @@ def favicon():
 @app.route("/manifest.json", methods=["GET"])
 def manifest():
     return _json_resp({
-        "name": "Tài Xỉu AI • HitClub",
-        "short_name": "TX AI",
+        "name": "Tài Xỉu AI • LC79",
+        "short_name": "LC79 AI",
         "start_url": "/",
         "display": "standalone",
         "background_color": "#F0F0F0",
@@ -105,7 +91,7 @@ def _json_resp(data: Any, status: int = 200) -> Response:
 
 
 # ═══════════════════════════════════════════════════════
-# THUẬT TOÁN 12-ALGO FAST-DECAY PRECISION (từ c17.py)
+# THUẬT TOÁN 12-ALGO FAST-DECAY PRECISION
 # ═══════════════════════════════════════════════════════
 def _to_bits(hist: List[str]) -> List[int]:
     return [1 if c == "T" else 0 for c in hist]
@@ -269,7 +255,6 @@ def predict_fast_decay(
     hist: List[str],
     min_required: Optional[int] = None,
 ) -> Tuple[Optional[str], float, List[Dict[str, Any]]]:
-    """Trả (pred 'T'/'X'/None, confidence %, chi_tiet_12_algo)."""
     req = 1 if min_required is None else min_required
     if len(hist) < req:
         return (None, 0.0, [])
@@ -461,7 +446,7 @@ def _extract_rows(payload: Any) -> List[Dict[str, Any]]:
 
 
 def _fetch(channel: str, force: bool = False) -> Optional[List[Dict[str, Any]]]:
-    url = HU_UPSTREAM if channel == "hu" else MD5_UPSTREAM
+    url = LC79_HU_UPSTREAM if channel == "hu" else LC79_MD5_UPSTREAM
     slot = _cache[channel]
     now = time.time()
 
@@ -493,7 +478,7 @@ def _fetch(channel: str, force: bool = False) -> Optional[List[Dict[str, Any]]]:
                 slot["ts"] = now
                 return merged
         except Exception as exc:
-            log.warning("[%s] attempt %d failed: %s", channel, attempt, type(exc).__name__)
+            log.warning("[lc79:%s] attempt %d failed: %s", channel, attempt, type(exc).__name__)
             if attempt < HTTP_RETRIES:
                 time.sleep(0.5 * attempt)
 
@@ -501,7 +486,7 @@ def _fetch(channel: str, force: bool = False) -> Optional[List[Dict[str, Any]]]:
 
 
 # ═══════════════════════════════════════════════════════
-# BUILD JSON THEO MẪU HITCLUB
+# BUILD JSON
 # ═══════════════════════════════════════════════════════
 def _next_phien(phien_val: Any) -> Any:
     if isinstance(phien_val, int):
@@ -619,7 +604,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<title>Tài Xỉu AI • Lc79 Neo Brutalism</title>
+<title>Tài Xỉu AI • LC79 Neo Brutalism</title>
 <meta name="theme-color" content="#F0F0F0">
 <link rel="manifest" href="/manifest.json">
 <style>
@@ -767,10 +752,10 @@ body{padding:16px 12px 44px;display:flex;justify-content:center;}
   </div>
 
   <div class="api-box">
-    <div class="ttl">Endpoints JSON API</div>
-    <div class="api-row"><span>Dự đoán:</span><a id="lnkPred" href="/api/hu" target="_blank">/api/hu</a></div>
-    <div class="api-row"><span>Thống kê:</span><a id="lnkTk" href="/api/hu/thongke" target="_blank">/api/hu/thongke</a></div>
-    <div class="api-row"><span>Lịch sử:</span><a id="lnkHis" href="/api/hu/history" target="_blank">/api/hu/history</a></div>
+    <div class="ttl">Endpoints JSON API (LC79)</div>
+    <div class="api-row"><span>Dự đoán:</span><a id="lnkPred" href="/api/lc79/hu" target="_blank">/api/lc79/hu</a></div>
+    <div class="api-row"><span>Thống kê:</span><a id="lnkTk" href="/api/lc79/hu/thongke" target="_blank">/api/lc79/hu/thongke</a></div>
+    <div class="api-row"><span>Lịch sử:</span><a id="lnkHis" href="/api/lc79/hu/history" target="_blank">/api/lc79/hu/history</a></div>
   </div>
 
   <div class="foot">
@@ -804,6 +789,9 @@ function showToast(msg) {
 function closeModals() {
   document.querySelectorAll('.modal-overlay').forEach(m => m.classList.remove('active'));
 }
+function baseUrl(bang) {
+  return bang === 'md5' ? '/api/lc79/md5' : '/api/lc79/hu';
+}
 function switchTab(bang) {
   if (bang === currentBang) return;
   currentBang = bang;
@@ -813,7 +801,7 @@ function switchTab(bang) {
   p.textContent = 'Đang tải...';
   document.getElementById('confWrap').style.display = 'none';
 
-  const base = bang === 'md5' ? '/api/md5' : '/api/hu';
+  const base = baseUrl(bang);
   document.getElementById('lnkPred').href = base;
   document.getElementById('lnkPred').textContent = base;
   document.getElementById('lnkTk').href = base + '/thongke';
@@ -828,7 +816,7 @@ function copyResult() {
   const ph = document.getElementById('phienDuDoan').textContent;
   const conf = document.getElementById('confVal').textContent;
   if (p === 'Đang tải...') return;
-  const text = `HitClub ${currentBang.toUpperCase()} | Phiên ${ph} | ${p} (${conf})`;
+  const text = `LC79 ${currentBang.toUpperCase()} | Phiên ${ph} | ${p} (${conf})`;
   navigator.clipboard.writeText(text).then(() => showToast('✅ Đã copy: ' + text));
 }
 function openDetail() {
@@ -855,7 +843,7 @@ function renderDetail() {
 }
 
 async function fetchData() {
-  const base = currentBang === 'md5' ? '/api/md5' : '/api/hu';
+  const base = baseUrl(currentBang);
   try {
     const [rPred, rTk] = await Promise.all([
       fetch(base + '?detail=1'),
@@ -864,7 +852,7 @@ async function fetchData() {
     const d = await rPred.json();
     const tk = await rTk.json();
     if (d.success === false) {
-      document.getElementById('errorBox').innerHTML = `<div class="err">⚠️ ${d.error || 'Lỗi API'}</div>`;
+      document.getElementById('errorBox').innerHTML = `<div class="err">⚠️ ${d.error || 'Lỗi API LC79'}</div>`;
       return;
     }
     document.getElementById('errorBox').innerHTML = '';
@@ -941,61 +929,69 @@ setInterval(fetchData, 2000);
 
 
 # ═══════════════════════════════════════════════════════
-# ROUTES: HTML TRANG CHỦ + 6 GET JSON API (HŨ & MD5)
+# ROUTES: HTML TRANG CHỦ + GET JSON API (LC79)
 # ═══════════════════════════════════════════════════════
 @app.route("/", methods=["GET"])
 def index():
     return render_template_string(HTML_TEMPLATE, credit=CREDIT)
 
 
+def _predict_response(channel: str):
+    rows = _fetch(channel, force=(request.args.get("force") == "1"))
+    if not rows:
+        return _json_resp({"success": False, "error": f"Không lấy được dữ liệu LC79 {channel.upper()}"}, status=502)
+    return _json_resp(_build_predict(rows, include_algos=(request.args.get("detail") == "1")))
+
+
+def _thongke_response(channel: str):
+    rows = _fetch(channel, force=(request.args.get("force") == "1"))
+    if not rows:
+        return _json_resp({"success": False, "error": f"Không lấy được dữ liệu LC79 {channel.upper()}"}, status=502)
+    pred_now = _build_predict(rows)
+    return _json_resp(_build_thongke(rows, pred_now))
+
+
+def _history_response(channel: str):
+    rows = _fetch(channel, force=(request.args.get("force") == "1"))
+    if not rows:
+        return _json_resp({"success": False, "error": f"Không lấy được dữ liệu LC79 {channel.upper()}"}, status=502)
+    return _json_resp(_build_history(rows, request.args.get("limit")))
+
+
+@app.route("/api/lc79/hu", methods=["GET"])
 @app.route("/api/hu", methods=["GET"])
-def get_hu():
-    rows = _fetch("hu", force=(request.args.get("force") == "1"))
-    if not rows:
-        return _json_resp({"success": False, "error": "Không lấy được dữ liệu Hũ"}, status=502)
-    return _json_resp(_build_predict(rows, include_algos=(request.args.get("detail") == "1")))
+def get_lc79_hu():
+    return _predict_response("hu")
 
 
+@app.route("/api/lc79/hu/thongke", methods=["GET"])
 @app.route("/api/hu/thongke", methods=["GET"])
-def get_hu_thongke():
-    rows = _fetch("hu", force=(request.args.get("force") == "1"))
-    if not rows:
-        return _json_resp({"success": False, "error": "Không lấy được dữ liệu Hũ"}, status=502)
-    pred_now = _build_predict(rows)
-    return _json_resp(_build_thongke(rows, pred_now))
+def get_lc79_hu_thongke():
+    return _thongke_response("hu")
 
 
+@app.route("/api/lc79/hu/history", methods=["GET"])
 @app.route("/api/hu/history", methods=["GET"])
-def get_hu_history():
-    rows = _fetch("hu", force=(request.args.get("force") == "1"))
-    if not rows:
-        return _json_resp({"success": False, "error": "Không lấy được dữ liệu Hũ"}, status=502)
-    return _json_resp(_build_history(rows, request.args.get("limit")))
+def get_lc79_hu_history():
+    return _history_response("hu")
 
 
+@app.route("/api/lc79/md5", methods=["GET"])
 @app.route("/api/md5", methods=["GET"])
-def get_md5():
-    rows = _fetch("md5", force=(request.args.get("force") == "1"))
-    if not rows:
-        return _json_resp({"success": False, "error": "Không lấy được dữ liệu MD5"}, status=502)
-    return _json_resp(_build_predict(rows, include_algos=(request.args.get("detail") == "1")))
+def get_lc79_md5():
+    return _predict_response("md5")
 
 
+@app.route("/api/lc79/md5/thongke", methods=["GET"])
 @app.route("/api/md5/thongke", methods=["GET"])
-def get_md5_thongke():
-    rows = _fetch("md5", force=(request.args.get("force") == "1"))
-    if not rows:
-        return _json_resp({"success": False, "error": "Không lấy được dữ liệu MD5"}, status=502)
-    pred_now = _build_predict(rows)
-    return _json_resp(_build_thongke(rows, pred_now))
+def get_lc79_md5_thongke():
+    return _thongke_response("md5")
 
 
+@app.route("/api/lc79/md5/history", methods=["GET"])
 @app.route("/api/md5/history", methods=["GET"])
-def get_md5_history():
-    rows = _fetch("md5", force=(request.args.get("force") == "1"))
-    if not rows:
-        return _json_resp({"success": False, "error": "Không lấy được dữ liệu MD5"}, status=502)
-    return _json_resp(_build_history(rows, request.args.get("limit")))
+def get_lc79_md5_history():
+    return _history_response("md5")
 
 
 if __name__ == "__main__":
