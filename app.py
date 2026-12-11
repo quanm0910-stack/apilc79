@@ -1,14 +1,15 @@
 # -*- coding: utf-8 -*-
 """
-HitClub Hũ + MD5 API — 12-Algo Fast-Decay Precision (từ c17.py)
-GET routes:
-  - GET /                : trạng thái & danh sách route (ẩn upstream)
-  - GET /api/hu          : dự đoán Hũ
-  - GET /api/hu/thongke  : thống kê đúng/sai Hũ
-  - GET /api/hu/history  : lịch sử phiên Hũ
-  - GET /api/md5         : dự đoán MD5
-  - GET /api/md5/thongke : thống kê đúng/sai MD5
-  - GET /api/md5/history : lịch sử phiên MD5
+HitClub Hũ + MD5 API & Giao diện Neo Brutalism
+Thuật toán: 12-Algo Fast-Decay Precision (từ c17.py)
+Routes:
+  - GET /                : Giao diện HTML Neo Brutalism (Tab HŨ / MD5)
+  - GET /api/hu          : JSON dự đoán Hũ
+  - GET /api/hu/thongke  : JSON thống kê Hũ
+  - GET /api/hu/history  : JSON lịch sử Hũ
+  - GET /api/md5         : JSON dự đoán MD5
+  - GET /api/md5/thongke : JSON thống kê MD5
+  - GET /api/md5/history : JSON lịch sử MD5
 """
 
 import json
@@ -20,7 +21,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import requests
-from flask import Flask, Response, request
+from flask import Flask, Response, render_template_string, request
 
 # ═══════════════════════════════════════════════════════
 # CẤU HÌNH UPSTREAM & SERVER
@@ -33,8 +34,9 @@ MD5_UPSTREAM = os.environ.get(
     "HITCLUB_MD5_UPSTREAM",
     "https://apihitclubhihi.onrender.com/api/hitclub/md5",
 )
+CREDIT = os.environ.get("API_CREDIT", "@Joyboy36vn")
 TARGET_SESSIONS = max(20, min(int(os.environ.get("TX_TARGET_SESSIONS", "400")), 2000))
-CACHE_TTL = float(os.environ.get("TX_CACHE_TTL", "4"))
+CACHE_TTL = float(os.environ.get("TX_CACHE_TTL", "3"))
 HTTP_TIMEOUT = float(os.environ.get("TX_HTTP_TIMEOUT", "20"))
 HTTP_RETRIES = int(os.environ.get("TX_HTTP_RETRIES", "2"))
 REVERSE_MODE = os.environ.get("REVERSE_MODE", "0").strip() in ("1", "true", "True")
@@ -51,7 +53,7 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
 )
-log = logging.getLogger("hitclub-fda12")
+log = logging.getLogger("hitclub-fda12-ui")
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -70,6 +72,28 @@ def add_headers(resp: Response) -> Response:
 @app.route("/favicon.ico", methods=["GET"])
 def favicon():
     return ("", 204)
+
+
+@app.route("/manifest.json", methods=["GET"])
+def manifest():
+    return _json_resp({
+        "name": "Tài Xỉu AI • HitClub",
+        "short_name": "TX AI",
+        "start_url": "/",
+        "display": "standalone",
+        "background_color": "#F0F0F0",
+        "theme_color": "#F0F0F0",
+        "icons": [{
+            "src": "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎲</text></svg>",
+            "sizes": "192x192",
+            "type": "image/svg+xml",
+        }],
+    })
+
+
+@app.route("/sw.js", methods=["GET"])
+def sw():
+    return Response("self.addEventListener('fetch', function(e) {});", mimetype="application/javascript")
 
 
 def _json_resp(data: Any, status: int = 200) -> Response:
@@ -219,35 +243,35 @@ def algo_12_ewma_precision(hist: List[str]) -> int:
 
 
 ALGO_12 = [
-    algo_1_markov,
-    algo_2_ema,
-    algo_3_rsi,
-    algo_4_streak,
-    algo_5_parity,
-    algo_6_slope,
-    algo_7_volatility,
-    algo_8_mode,
-    algo_9_quantile,
-    algo_10_momentum,
-    algo_11_ratio,
-    algo_12_ewma_precision,
+    ("Markov Bậc 1", algo_1_markov),
+    ("EMA Nhanh/Chậm", algo_2_ema),
+    ("RSI 14", algo_3_rsi),
+    ("Bẻ Bệt (Streak)", algo_4_streak),
+    ("Chẵn Lẻ 6 Phiên", algo_5_parity),
+    ("Độ Dốc (Slope)", algo_6_slope),
+    ("Biến Động (Std)", algo_7_volatility),
+    ("Mode 20 Phiên", algo_8_mode),
+    ("Phân Vị (Quantile)", algo_9_quantile),
+    ("Động Lượng (Momentum)", algo_10_momentum),
+    ("Tỷ Lệ Đảo (Ratio)", algo_11_ratio),
+    ("EWMA Precision", algo_12_ewma_precision),
 ]
 
 
-def predict_fast_decay(hist: List[str]) -> Tuple[Optional[str], float]:
-    """Trả (pred 'T'/'X'/None, confidence 0..1)."""
+def predict_fast_decay(hist: List[str]) -> Tuple[Optional[str], float, List[Dict[str, Any]]]:
+    """Trả (pred 'T'/'X'/None, confidence %, chi_tiet_12_algo)."""
     min_h = min(FDA["min_hist"], max(6, len(hist)))
     if len(hist) < min_h:
-        return (None, 0.0)
+        return (None, 0.0, [])
 
-    votes = np.array([fn(hist) for fn in ALGO_12], dtype=float)
+    votes = np.array([fn(hist) for _, fn in ALGO_12], dtype=float)
     ages = np.arange(len(votes) - 1, -1, -1, dtype=float)
     decay_w = FDA["lambda"] ** ages
     precision_w = np.abs(votes) + FDA["prec_weight"]
     w = decay_w * precision_w
     s = float(w.sum())
     if s == 0.0:
-        return (None, 0.0)
+        return (None, 0.0, [])
     w /= s
 
     score = float(np.sum(votes * w))
@@ -257,7 +281,16 @@ def predict_fast_decay(hist: List[str]) -> Tuple[Optional[str], float]:
     if REVERSE_MODE:
         pred = "X" if pred == "T" else "T"
 
-    return (pred, round(min(max(conf, 0.0), 0.99) * 100.0, 1))
+    details: List[Dict[str, Any]] = []
+    for idx, (name, _) in enumerate(ALGO_12):
+        v = int(votes[idx])
+        details.append({
+            "name": name,
+            "vote": "TÀI" if v > 0 else ("XỈU" if v < 0 else "HÒA"),
+            "weight": round(float(w[idx]) * 100.0, 2),
+        })
+
+    return (pred, round(min(max(conf, 0.0), 0.99) * 100.0, 1), details)
 
 
 # ═══════════════════════════════════════════════════════
@@ -463,15 +496,15 @@ def _next_phien(phien_val: Any) -> Any:
     return (int(m.group(0)) + 1) if m else None
 
 
-def _build_predict(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+def _build_predict(rows: List[Dict[str, Any]], include_algos: bool = False) -> Dict[str, Any]:
     last = rows[-1]
     seq = [r["tx"] for r in rows]
-    pred_tx, ti_le = predict_fast_decay(seq)
+    pred_tx, ti_le, algos = predict_fast_decay(seq)
     if pred_tx is None:
         pred_tx = "T" if seq.count("T") >= seq.count("X") else "X"
         ti_le = 50.0
 
-    return {
+    res = {
         "phien": last["phien"],
         "ket_qua": "TÀI" if last["tx"] == "T" else "XỈU",
         "chi_tiet": last["chi_tiet"],
@@ -479,8 +512,11 @@ def _build_predict(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
         "phien du doan": _next_phien(last["phien"]),
         "du_doan": "TAI" if pred_tx == "T" else "XIU",
         "ti_le": ti_le,
-        "cau": "".join(seq[-15:]),
+        "cau": "".join(seq[-20:]),
     }
+    if include_algos:
+        res["algos"] = algos
+    return res
 
 
 def _build_thongke(rows: List[Dict[str, Any]], pred_now: Dict[str, Any]) -> Dict[str, Any]:
@@ -493,7 +529,7 @@ def _build_thongke(rows: List[Dict[str, Any]], pred_now: Dict[str, Any]) -> Dict
 
     for i in range(start_idx, len(seq)):
         sub = seq[:i]
-        p_tx, conf = predict_fast_decay(sub)
+        p_tx, conf, _ = predict_fast_decay(sub)
         if p_tx is None:
             continue
         actual_tx = seq[i]
@@ -557,18 +593,339 @@ def _build_history(rows: List[Dict[str, Any]], limit_raw: Optional[str] = None) 
 
 
 # ═══════════════════════════════════════════════════════
-# GET ROUTES (HŨ & MD5)
+# GIAO DIỆN HTML NEO BRUTALISM (TỪ app (2).py)
+# ═══════════════════════════════════════════════════════
+HTML_TEMPLATE = r"""<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Tài Xỉu AI • HitClub Neo Brutalism</title>
+<meta name="theme-color" content="#F0F0F0">
+<link rel="manifest" href="/manifest.json">
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Space+Mono:wght@700&display=swap');
+*{box-sizing:border-box;margin:0;padding:0;font-family:'Space Mono','Courier New',monospace;user-select:none;-webkit-user-select:none;}
+html,body{width:100%;min-height:100%;overflow-x:hidden;background:#F0F0F0;}
+body{padding:16px 12px 44px;display:flex;justify-content:center;}
+.wrap{width:100%;max-width:480px;}
+
+.brand{text-align:center;margin-bottom:14px;}
+.brand h1{font-size:21px;font-weight:900;letter-spacing:2px;text-transform:uppercase;background:#FFFF00;display:inline-block;padding:6px 14px;border:3px solid #000;box-shadow:4px 4px 0 #000;}
+.brand p{font-size:10px;color:#333;margin-top:8px;font-weight:700;letter-spacing:1px;text-transform:uppercase;}
+
+.tabs{display:flex;gap:0;margin-bottom:14px;border:3px solid #000;box-shadow:4px 4px 0 #000;}
+.tab{flex:1;padding:12px 10px;text-align:center;font-size:12px;font-weight:900;letter-spacing:.5px;cursor:pointer;color:#000;background:#FFF;text-transform:uppercase;transition:.15s;}
+.tab.active{background:#00FF00;}
+.tab+.tab{border-left:3px solid #000;}
+
+.card{background:#FFF;border:3px solid #000;box-shadow:6px 6px 0 #000;padding:16px;margin-bottom:14px;}
+.pred-label{font-size:10px;color:#000;text-transform:uppercase;letter-spacing:2px;text-align:center;margin-bottom:12px;font-weight:900;background:#FFFF00;display:inline-block;padding:3px 10px;border:2px solid #000;margin-left:50%;transform:translateX(-50%);}
+.pred-side{text-align:center;font-size:52px;font-weight:900;line-height:1;letter-spacing:3px;padding:8px 0;transition:.25s;}
+.pred-side.tai{color:#FF2222;text-shadow:3px 3px 0 #000;}
+.pred-side.xiu{color:#0066FF;text-shadow:3px 3px 0 #000;}
+.pred-side.waiting{font-size:18px;color:#888;letter-spacing:1px;}
+
+.conf-wrap{display:flex;align-items:center;justify-content:center;gap:10px;margin-top:12px;}
+.conf-chip{display:inline-flex;align-items:center;gap:8px;padding:6px 12px;background:#F0F0F0;border:2px solid #000;box-shadow:2px 2px 0 #000;}
+.conf-chip .lbl{font-size:10px;color:#000;text-transform:uppercase;letter-spacing:1px;font-weight:900;}
+.conf-chip .val{font-size:14px;font-weight:900;color:#000;}
+.conf-bar{width:90px;height:8px;background:#FFF;border:2px solid #000;overflow:hidden;}
+.conf-fill{height:100%;width:0%;background:#00FF00;transition:width .4s;}
+
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:16px;}
+.info{background:#F0F0F0;border:2px solid #000;padding:8px 10px;box-shadow:2px 2px 0 #000;}
+.info .k{font-size:9px;color:#000;text-transform:uppercase;letter-spacing:1px;font-weight:900;margin-bottom:3px;}
+.info .v{font-size:14px;font-weight:900;letter-spacing:.5px;color:#000;}
+.v.tai{color:#FF2222;}
+.v.xiu{color:#0066FF;}
+.v.ok{color:#00AA00;}
+.v.bad{color:#CC0000;}
+.info .v.small{font-size:11px;}
+
+.cau-box{margin-top:16px;}
+.cau-title{font-size:10px;color:#000;text-transform:uppercase;letter-spacing:2px;font-weight:900;margin-bottom:8px;padding-left:8px;border-left:4px solid #000;}
+.cau-list{display:flex;flex-wrap:wrap;gap:4px;}
+.cau-cell{width:26px;height:26px;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:900;border:2px solid #000;}
+.cau-cell.t{background:#FF5555;color:#000;}
+.cau-cell.x{background:#55AAFF;color:#000;}
+
+.stats-box{margin-top:16px;padding:10px;background:#F0F0F0;border:2px solid #000;box-shadow:2px 2px 0 #000;}
+.stats-title{font-size:10px;color:#000;text-transform:uppercase;letter-spacing:2px;font-weight:900;margin-bottom:8px;padding-left:8px;border-left:4px solid #000;}
+.stats-row{display:flex;gap:6px;margin-bottom:8px;}
+.stat-pill{flex:1;text-align:center;padding:6px;background:#FFF;border:2px solid #000;box-shadow:2px 2px 0 #000;}
+.stat-pill .num{font-size:16px;font-weight:900;}
+.stat-pill .lbl{font-size:9px;color:#000;text-transform:uppercase;letter-spacing:.5px;margin-top:2px;font-weight:900;}
+.stat-pill.win .num{color:#00AA00;}
+.stat-pill.loss .num{color:#CC0000;}
+.stat-pill.rate .num{color:#FF8800;}
+.recent-list{display:flex;gap:3px;flex-wrap:wrap;margin-top:6px;}
+.recent-cell{width:22px;height:22px;display:flex;align-items:center;justify-content:center;font-size:10px;font-weight:900;border:2px solid #000;}
+.recent-cell.ok{background:#00FF00;}
+.recent-cell.bad{background:#FF5555;}
+
+.copy-btn{display:flex;align-items:center;justify-content:center;gap:8px;width:100%;margin-top:12px;padding:11px;background:#FFFF00;border:3px solid #000;color:#000;font-weight:900;font-size:12px;cursor:pointer;box-shadow:4px 4px 0 #000;text-transform:uppercase;}
+.copy-btn:active{transform:translate(4px,4px);box-shadow:0 0 0 #000;}
+
+.api-box{margin-top:14px;padding:10px;background:#FFF;border:3px solid #000;box-shadow:4px 4px 0 #000;font-size:11px;}
+.api-box .ttl{font-weight:900;text-transform:uppercase;margin-bottom:6px;background:#00FF00;display:inline-block;padding:2px 6px;border:2px solid #000;}
+.api-row{display:flex;justify-content:space-between;align-items:center;padding:4px 0;border-bottom:1px dashed #999;gap:6px;}
+.api-row:last-child{border-bottom:none;}
+.api-row a{color:#0055CC;text-decoration:none;font-weight:900;word-break:break-all;}
+
+.err{background:#FF5555;border:3px solid #000;color:#000;padding:10px 14px;font-size:12px;margin-bottom:12px;font-weight:900;box-shadow:4px 4px 0 #000;text-transform:uppercase;}
+.foot{text-align:center;font-size:11px;color:#555;margin-top:14px;font-weight:700;}
+.dot{display:inline-block;width:8px;height:8px;background:#00AA00;border:2px solid #000;margin-right:6px;vertical-align:middle;}
+.credit{margin-top:8px;font-size:11px;color:#000;font-weight:900;background:#FFFF00;display:inline-block;padding:3px 10px;border:2px solid #000;box-shadow:2px 2px 0 #000;}
+
+.toast{position:fixed;bottom:24px;left:50%;transform:translateX(-50%) translateY(80px);background:#000;color:#FFFF00;padding:12px 20px;border:3px solid #FFFF00;font-size:12px;font-weight:900;box-shadow:4px 4px 0 #FFFF00;opacity:0;transition:.3s;z-index:9999;pointer-events:none;text-transform:uppercase;max-width:90%;}
+.toast.show{opacity:1;transform:translateX(-50%) translateY(0);}
+
+.modal-overlay{position:fixed;inset:0;background:rgba(0,0,0,.85);z-index:10001;display:none;justify-content:center;align-items:center;padding:14px;}
+.modal-overlay.active{display:flex;}
+.modal-box{width:100%;max-width:480px;background:#FFF;border:4px solid #000;padding:16px;box-shadow:8px 8px 0 #FF00FF;max-height:85vh;display:flex;flex-direction:column;}
+.modal-header{display:flex;justify-content:space-between;align-items:center;font-weight:900;font-size:14px;text-transform:uppercase;margin-bottom:12px;border-bottom:3px solid #000;padding-bottom:8px;}
+.close-btn{cursor:pointer;font-size:20px;font-weight:900;}
+.detail-item{padding:7px 4px;border-bottom:1px dashed #000;display:flex;justify-content:space-between;align-items:center;font-size:11px;font-weight:800;}
+.detail-item:last-child{border-bottom:none;}
+.d-pred{padding:2px 6px;border:2px solid #000;font-size:10px;font-weight:900;}
+.d-pred.t{background:#FF5555;}
+.d-pred.x{background:#55AAFF;}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <div class="brand">
+    <h1>🎲 TÀI XỈU AI • HITCLUB</h1>
+    <p>12-Algo Fast-Decay Precision</p>
+  </div>
+
+  <div class="tabs">
+    <div class="tab active" data-bang="hu" onclick="switchTab('hu')">🎰 HŨ</div>
+    <div class="tab" data-bang="md5" onclick="switchTab('md5')">💎 MD5</div>
+  </div>
+
+  <div id="errorBox"></div>
+
+  <div class="card">
+    <div class="pred-label">▸ Dự Đoán Phiên Tiếp ◂</div>
+    <div id="predSide" class="pred-side waiting">Đang tải...</div>
+    <div class="conf-wrap" id="confWrap" style="display:none">
+      <div class="conf-chip">
+        <span class="lbl">Tin cậy</span>
+        <div class="conf-bar"><div class="conf-fill" id="confFill"></div></div>
+        <span class="val" id="confVal">0%</span>
+      </div>
+    </div>
+
+    <div class="grid">
+      <div class="info"><div class="k">Phiên Dự Đoán</div><div class="v" id="phienDuDoan">--</div></div>
+      <div class="info"><div class="k">Phiên Trước</div><div class="v" id="phienTruoc">--</div></div>
+      <div class="info"><div class="k">Kết Quả Trước</div><div class="v" id="ketqua">--</div></div>
+      <div class="info"><div class="k">Xúc Xắc / Tổng</div><div class="v" id="xucxac">--</div></div>
+      <div class="info"><div class="k">Ván Trước</div><div class="v" id="vantruoc">--</div></div>
+      <div class="info"><div class="k">Cập Nhật</div><div class="v small" id="thoigian">--</div></div>
+    </div>
+
+    <div class="cau-box">
+      <div class="cau-title">CẦU 20 PHIÊN GẦN NHẤT</div>
+      <div class="cau-list" id="cauList"></div>
+    </div>
+
+    <div class="stats-box">
+      <div class="stats-title">THỐNG KÊ BACKTEST</div>
+      <div class="stats-row">
+        <div class="stat-pill win"><div class="num" id="stWin">0</div><div class="lbl">Đúng</div></div>
+        <div class="stat-pill loss"><div class="num" id="stLoss">0</div><div class="lbl">Sai</div></div>
+        <div class="stat-pill rate"><div class="num" id="stRate">0%</div><div class="lbl">Tỉ lệ</div></div>
+      </div>
+      <div class="recent-list" id="stRecent"></div>
+    </div>
+
+    <button class="copy-btn" onclick="copyResult()">📋 Copy Dự Đoán</button>
+    <button class="copy-btn" onclick="openDetail()" style="background:#FF66FF;">🧠 Chi Tiết 12 Thuật Toán</button>
+  </div>
+
+  <div class="api-box">
+    <div class="ttl">Endpoints JSON API</div>
+    <div class="api-row"><span>Dự đoán:</span><a id="lnkPred" href="/api/hu" target="_blank">/api/hu</a></div>
+    <div class="api-row"><span>Thống kê:</span><a id="lnkTk" href="/api/hu/thongke" target="_blank">/api/hu/thongke</a></div>
+    <div class="api-row"><span>Lịch sử:</span><a id="lnkHis" href="/api/hu/history" target="_blank">/api/hu/history</a></div>
+  </div>
+
+  <div class="foot">
+    <div><span class="dot"></span>Auto cập nhật mỗi 2 giây</div>
+    <div class="credit">👑 {{ credit }}</div>
+  </div>
+</div>
+
+<div class="modal-overlay" id="detail-modal">
+  <div class="modal-box">
+    <div class="modal-header">
+      <span>🧠 12 Thuật Toán Bỏ Phiếu</span>
+      <span class="close-btn" onclick="closeModals()">✕</span>
+    </div>
+    <div style="overflow-y:auto;flex:1;" id="detailContent"></div>
+  </div>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<script>
+let currentBang = 'hu';
+let lastAlgos = [];
+
+function showToast(msg) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.classList.add('show');
+  setTimeout(() => t.classList.remove('show'), 2400);
+}
+function closeModals() {
+  document.querySelectorAll('.modal-overlay').forEach(m => m.classList.remove('active'));
+}
+function switchTab(bang) {
+  if (bang === currentBang) return;
+  currentBang = bang;
+  document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.bang === bang));
+  const p = document.getElementById('predSide');
+  p.className = 'pred-side waiting';
+  p.textContent = 'Đang tải...';
+  document.getElementById('confWrap').style.display = 'none';
+
+  const base = bang === 'md5' ? '/api/md5' : '/api/hu';
+  document.getElementById('lnkPred').href = base;
+  document.getElementById('lnkPred').textContent = base;
+  document.getElementById('lnkTk').href = base + '/thongke';
+  document.getElementById('lnkTk').textContent = base + '/thongke';
+  document.getElementById('lnkHis').href = base + '/history';
+  document.getElementById('lnkHis').textContent = base + '/history';
+
+  fetchData();
+}
+function copyResult() {
+  const p = document.getElementById('predSide').textContent;
+  const ph = document.getElementById('phienDuDoan').textContent;
+  const conf = document.getElementById('confVal').textContent;
+  if (p === 'Đang tải...') return;
+  const text = `HitClub ${currentBang.toUpperCase()} | Phiên ${ph} | ${p} (${conf})`;
+  navigator.clipboard.writeText(text).then(() => showToast('✅ Đã copy: ' + text));
+}
+function openDetail() {
+  document.getElementById('detail-modal').classList.add('active');
+  renderDetail();
+}
+function renderDetail() {
+  const el = document.getElementById('detailContent');
+  if (!lastAlgos || !lastAlgos.length) {
+    el.innerHTML = '<div style="padding:14px;text-align:center;font-weight:800;">Chưa có dữ liệu chi tiết</div>';
+    return;
+  }
+  el.innerHTML = lastAlgos.map((d, i) => {
+    const cls = d.vote === 'TÀI' ? 't' : (d.vote === 'XỈU' ? 'x' : '');
+    return `
+      <div class="detail-item">
+        <div>
+          <div style="font-weight:900;">${i + 1}. ${d.name}</div>
+          <div style="font-size:9px;color:#555;">Trọng số: ${d.weight}%</div>
+        </div>
+        <span class="d-pred ${cls}">${d.vote}</span>
+      </div>`;
+  }).join('');
+}
+
+async function fetchData() {
+  const base = currentBang === 'md5' ? '/api/md5' : '/api/hu';
+  try {
+    const [rPred, rTk] = await Promise.all([
+      fetch(base + '?detail=1'),
+      fetch(base + '/thongke')
+    ]);
+    const d = await rPred.json();
+    const tk = await rTk.json();
+    if (d.success === false) {
+      document.getElementById('errorBox').innerHTML = `<div class="err">⚠️ ${d.error || 'Lỗi API'}</div>`;
+      return;
+    }
+    document.getElementById('errorBox').innerHTML = '';
+    render(d, tk);
+  } catch (e) {
+    document.getElementById('errorBox').innerHTML = '<div class="err">⚠️ Mất kết nối máy chủ</div>';
+  }
+}
+
+function render(d, tk) {
+  lastAlgos = d.algos || [];
+  const p = document.getElementById('predSide');
+  p.textContent = d.du_doan === 'TAI' ? 'TÀI' : 'XỈU';
+  p.className = 'pred-side ' + (d.du_doan === 'TAI' ? 'tai' : 'xiu');
+
+  document.getElementById('confWrap').style.display = 'flex';
+  document.getElementById('confVal').textContent = d.ti_le + '%';
+  document.getElementById('confFill').style.width = d.ti_le + '%';
+
+  document.getElementById('phienDuDoan').textContent = '#' + d['phien du doan'];
+  document.getElementById('phienTruoc').textContent = '#' + d.phien;
+
+  const kq = document.getElementById('ketqua');
+  kq.textContent = d.ket_qua;
+  kq.className = 'v ' + (d.ket_qua === 'TÀI' ? 'tai' : 'xiu');
+
+  document.getElementById('xucxac').textContent = `${d.chi_tiet || '--'} (${d.tong ?? '--'})`;
+
+  const ds = (tk && tk.danh_sach) || [];
+  const prevItem = ds.length > 1 ? ds[1] : null;
+  const vt = document.getElementById('vantruoc');
+  if (prevItem && prevItem['kết quả']) {
+    const isOk = prevItem['kết quả'].includes('✅');
+    vt.textContent = isOk ? 'ĐÚNG ✅' : 'SAI ❌';
+    vt.className = 'v ' + (isOk ? 'ok' : 'bad');
+  } else {
+    vt.textContent = '--';
+    vt.className = 'v';
+  }
+
+  const now = new Date();
+  document.getElementById('thoigian').textContent = now.toTimeString().split(' ')[0];
+
+  document.getElementById('cauList').innerHTML = (d.cau || '').split('').map(c =>
+    `<div class="cau-cell ${c === 'T' ? 't' : 'x'}">${c}</div>`
+  ).join('');
+
+  if (tk && typeof tk.dung === 'number') {
+    document.getElementById('stWin').textContent = tk.dung;
+    document.getElementById('stLoss').textContent = tk.sai;
+    document.getElementById('stRate').textContent = tk.ty_le_dung + '%';
+
+    const recentItems = ds.slice(1, 13).reverse();
+    document.getElementById('stRecent').innerHTML = recentItems.map(item => {
+      const ok = (item['kết quả'] || '').includes('✅');
+      return `<div class="recent-cell ${ok ? 'ok' : 'bad'}">${ok ? '✓' : '✕'}</div>`;
+    }).join('');
+  }
+
+  if (document.getElementById('detail-modal').classList.contains('active')) renderDetail();
+}
+
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () => navigator.serviceWorker.register('/sw.js').catch(() => {}));
+}
+
+fetchData();
+setInterval(fetchData, 2000);
+</script>
+</body>
+</html>
+"""
+
+
+# ═══════════════════════════════════════════════════════
+# ROUTES: HTML TRANG CHỦ + 6 GET JSON API (HŨ & MD5)
 # ═══════════════════════════════════════════════════════
 @app.route("/", methods=["GET"])
 def index():
-    return _json_resp({
-        "status": "online",
-        "algorithm": "12-Algo Fast-Decay Precision",
-        "routes": {
-            "hu": ["/api/hu", "/api/hu/thongke", "/api/hu/history"],
-            "md5": ["/api/md5", "/api/md5/thongke", "/api/md5/history"],
-        },
-    })
+    return render_template_string(HTML_TEMPLATE, credit=CREDIT)
 
 
 @app.route("/api/hu", methods=["GET"])
@@ -576,7 +933,7 @@ def get_hu():
     rows = _fetch("hu", force=(request.args.get("force") == "1"))
     if not rows:
         return _json_resp({"success": False, "error": "Không lấy được dữ liệu Hũ"}, status=502)
-    return _json_resp(_build_predict(rows))
+    return _json_resp(_build_predict(rows, include_algos=(request.args.get("detail") == "1")))
 
 
 @app.route("/api/hu/thongke", methods=["GET"])
@@ -601,7 +958,7 @@ def get_md5():
     rows = _fetch("md5", force=(request.args.get("force") == "1"))
     if not rows:
         return _json_resp({"success": False, "error": "Không lấy được dữ liệu MD5"}, status=502)
-    return _json_resp(_build_predict(rows))
+    return _json_resp(_build_predict(rows, include_algos=(request.args.get("detail") == "1")))
 
 
 @app.route("/api/md5/thongke", methods=["GET"])
