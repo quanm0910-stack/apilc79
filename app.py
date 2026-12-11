@@ -18,8 +18,23 @@ from flask import Flask, Response, render_template_string, request
 # ═══════════════════════════════════════════════════════
 # CẤU HÌNH UPSTREAM & SERVER (LC79)
 # ═══════════════════════════════════════════════════════
-LC79_HU_UPSTREAM = os.environ.get("LC79_HU_UPSTREAM", "").strip()
-LC79_MD5_UPSTREAM = os.environ.get("LC79_MD5_UPSTREAM", "").strip()
+LC79_HU_UPSTREAM = [
+    u.strip()
+    for u in (
+        os.environ.get("LC79_HU_UPSTREAM", "").strip()
+        or os.environ.get("LC79_UPSTREAM", "").strip()
+        or "https://wtx.tele68.com/v1/tx/lite-sessions?cp=R&cl=R&pf=web&at=897ccdd1391cdbb50091fe7cd3283dd7"
+    ).split(",")
+    if u.strip()
+]
+LC79_MD5_UPSTREAM = [
+    u.strip()
+    for u in (
+        os.environ.get("LC79_MD5_UPSTREAM", "").strip()
+        or "https://wtxmd52.tele68.com/v1/txmd5/sessions?cp=R&cl=R&pf=web&at=897ccdd1391cdbb50091fe7cd3283dd7"
+    ).split(",")
+    if u.strip()
+]
 CREDIT = os.environ.get("API_CREDIT", "@Joyboy36vn")
 TARGET_SESSIONS = max(20, min(int(os.environ.get("TX_TARGET_SESSIONS", "1000")), 3000))
 CACHE_TTL = float(os.environ.get("TX_CACHE_TTL", "2.5"))
@@ -291,15 +306,26 @@ def predict_fast_decay(
 # ═══════════════════════════════════════════════════════
 # PARSE, MERGE LỊCH SỬ TÍCH LŨY & FETCH UPSTREAM
 # ═══════════════════════════════════════════════════════
+import threading
+
 _cache: Dict[str, Dict[str, Any]] = {
-    "hu": {"rows": [], "by_id": {}, "ts": 0.0},
-    "md5": {"rows": [], "by_id": {}, "ts": 0.0},
+    "hu": {"rows": [], "by_id": {}, "ts": 0.0, "last_error": None},
+    "md5": {"rows": [], "by_id": {}, "ts": 0.0, "last_error": None},
 }
+_cache_lock = threading.Lock()
+_http = requests.Session()
 
 BROWSER_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36 Chrome/124.0.0.0 Mobile Safari/537.36",
+    "User-Agent": "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
     "Accept": "application/json, text/plain, */*",
+    "Referer": "https://tele68.com/",
+    "Origin": "https://tele68.com",
 }
+
+
+def _with_cache_buster(url: str) -> str:
+    sep = "&" if "?" in url else "?"
+    return f"{url}{sep}_t={int(time.time() * 1000)}"
 
 
 def _norm_tx(v: Any) -> Optional[str]:
@@ -446,43 +472,54 @@ def _extract_rows(payload: Any) -> List[Dict[str, Any]]:
 
 
 def _fetch(channel: str, force: bool = False) -> Optional[List[Dict[str, Any]]]:
-    url = LC79_HU_UPSTREAM if channel == "hu" else LC79_MD5_UPSTREAM
-    slot = _cache[channel]
+    urls = LC79_HU_UPSTREAM if channel == "hu" else LC79_MD5_UPSTREAM
     now = time.time()
 
-    if not force and slot["rows"] and (now - slot["ts"]) < CACHE_TTL:
-        return slot["rows"]
+    with _cache_lock:
+        slot = _cache[channel]
+        if not force and slot["rows"] and (now - slot["ts"]) < CACHE_TTL:
+            return list(slot["rows"])
+        fallback_rows = list(slot["rows"]) if slot["rows"] else None
 
-    if not url:
-        return slot["rows"] or None
+    if not urls:
+        return fallback_rows
 
-    for attempt in range(1, HTTP_RETRIES + 1):
-        try:
-            resp = requests.get(url, headers=BROWSER_HEADERS, timeout=HTTP_TIMEOUT)
-            resp.raise_for_status()
-            fresh_rows = _extract_rows(resp.json())
-            if fresh_rows:
-                by_id: Dict[str, Dict[str, Any]] = slot["by_id"]
-                for r in fresh_rows:
-                    by_id[str(r["phien"])] = r
+    last_err = "Upstream trống"
+    for base_url in urls:
+        for attempt in range(1, HTTP_RETRIES + 1):
+            try:
+                resp = _http.get(_with_cache_buster(base_url), headers=BROWSER_HEADERS, timeout=HTTP_TIMEOUT)
+                resp.raise_for_status()
+                fresh_rows = _extract_rows(resp.json())
+                if fresh_rows:
+                    with _cache_lock:
+                        slot = _cache[channel]
+                        by_id: Dict[str, Dict[str, Any]] = slot["by_id"]
+                        for r in fresh_rows:
+                            by_id[str(r["phien"])] = r
 
-                merged = list(by_id.values())
-                if all(isinstance(r["phien"], int) for r in merged):
-                    merged.sort(key=lambda r: r["phien"])
+                        merged = list(by_id.values())
+                        if all(isinstance(r["phien"], int) for r in merged):
+                            merged.sort(key=lambda r: r["phien"])
 
-                if len(merged) > TARGET_SESSIONS:
-                    merged = merged[-TARGET_SESSIONS:]
-                    slot["by_id"] = {str(r["phien"]): r for r in merged}
+                        if len(merged) > TARGET_SESSIONS:
+                            merged = merged[-TARGET_SESSIONS:]
+                            slot["by_id"] = {str(r["phien"]): r for r in merged}
 
-                slot["rows"] = merged
-                slot["ts"] = now
-                return merged
-        except Exception as exc:
-            log.warning("[lc79:%s] attempt %d failed: %s", channel, attempt, type(exc).__name__)
-            if attempt < HTTP_RETRIES:
-                time.sleep(0.5 * attempt)
+                        slot["rows"] = merged
+                        slot["ts"] = time.time()
+                        slot["last_error"] = None
+                        return list(merged)
+                last_err = "Không parse được phiên hợp lệ từ upstream"
+            except Exception as exc:
+                last_err = f"{type(exc).__name__}: {exc}"
+                log.warning("[lc79:%s] url attempt %d failed: %s", channel, attempt, last_err)
+                if attempt < HTTP_RETRIES:
+                    time.sleep(0.5 * attempt)
 
-    return slot["rows"] or None
+    with _cache_lock:
+        _cache[channel]["last_error"] = last_err
+        return list(_cache[channel]["rows"]) if _cache[channel]["rows"] else None
 
 
 # ═══════════════════════════════════════════════════════
@@ -939,7 +976,12 @@ def index():
 def _predict_response(channel: str):
     rows = _fetch(channel, force=(request.args.get("force") == "1"))
     if not rows:
-        return _json_resp({"success": False, "error": f"Không lấy được dữ liệu LC79 {channel.upper()}"}, status=502)
+        with _cache_lock:
+            reason = _cache[channel].get("last_error")
+        msg = f"Không lấy được dữ liệu LC79 {channel.upper()}"
+        if reason:
+            msg = f"{msg} ({reason})"
+        return _json_resp({"success": False, "error": msg}, status=502)
     return _json_resp(_build_predict(rows, include_algos=(request.args.get("detail") == "1")))
 
 
@@ -996,4 +1038,4 @@ def get_lc79_md5_history():
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
-    app.run(host="0.0.0.0", port=port, debug=False)
+    app.run(host="0.0.0.0", port=port, debug=False, threaded=True)
