@@ -49,6 +49,7 @@ FDA = {
     "threshold": 0.0,
     "prec_weight": 0.5,
 }
+FDI = FDA
 
 logging.basicConfig(
     level=logging.INFO,
@@ -371,27 +372,74 @@ def _parse_phien(raw_id: Any, idx: int) -> Any:
 
 
 def _extract_rows(payload: Any) -> List[Dict[str, Any]]:
-    items: List[Dict[str, Any]] = []
+    # Nếu payload là JSON string thì parse lại
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except Exception:
+            return []
 
-    def _walk(o: Any):
-        if isinstance(o, dict):
-            items.append(o)
-            for v in o.values():
-                _walk(v)
-        elif isinstance(o, list):
-            for v in o:
-                _walk(v)
+    candidate_dicts: List[Dict[str, Any]] = []
 
-    _walk(payload)
+    # Ưu tiên mảng phiên trực tiếp nếu có
+    if isinstance(payload, list):
+        for x in payload:
+            if isinstance(x, dict):
+                candidate_dicts.append(x)
+    elif isinstance(payload, dict):
+        # Tìm danh sách phiên ở các key phổ biến trước
+        found_list = False
+        for key_path in (
+            ("list",), ("data",), ("history",), ("items",), ("records",), ("sessions",), ("rows",),
+            ("data", "list"), ("data", "items"), ("data", "history"), ("data", "records"), ("data", "sessions"),
+        ):
+            cur: Any = payload
+            ok = True
+            for kp in key_path:
+                if isinstance(cur, dict) and kp in cur:
+                    cur = cur[kp]
+                else:
+                    ok = False
+                    break
+            if ok and isinstance(cur, list) and cur and any(isinstance(i, dict) for i in cur):
+                candidate_dicts.extend([i for i in cur if isinstance(i, dict)])
+                found_list = True
+
+        # Nếu không tìm thấy list trực tiếp, duyệt đệ quy nhưng chỉ gom các dict có thông tin phiên/xúc xắc/kết quả
+        def _walk(o: Any):
+            if isinstance(o, dict):
+                has_id = _pick(o, ("phien", "id", "session", "sessionId", "session_id", "round", "issue", "ky")) is not None
+                has_dice = _pick(o, ("xuc_xac", "xucxac", "dice", "dices", "xx", "dices_result")) is not None
+                has_res = _pick(o, ("ket_qua", "ketqua", "resultTruyenThong", "result", "kq", "tx", "taixiu", "side")) is not None
+                has_tot = _pick(o, ("tong", "total", "point", "diem", "sum", "score")) is not None
+                if (has_id and (has_dice or has_res or has_tot)) or (has_dice and (has_res or has_tot)):
+                    if o not in candidate_dicts:
+                        candidate_dicts.append(o)
+                for v in o.values():
+                    _walk(v)
+            elif isinstance(o, list):
+                for v in o:
+                    _walk(v)
+
+        if not found_list:
+            _walk(payload)
+        else:
+            # Vẫn quét thêm nếu có phiên nằm lồng sâu hơn
+            _walk(payload)
 
     rows: List[Dict[str, Any]] = []
-    for idx, it in enumerate(items):
+    for idx, it in enumerate(candidate_dicts):
+        raw_id = _pick(it, ("phien", "id", "session", "sessionId", "session_id", "round", "issue", "ky"))
         raw_res = _pick(it, ("ket_qua", "ketqua", "resultTruyenThong", "result", "kq", "tx", "taixiu", "side"))
         tx = _norm_tx(raw_res)
 
         dices: List[int] = []
         raw_dice = _pick(it, ("xuc_xac", "xucxac", "dice", "dices", "xx", "dices_result"))
-        if isinstance(raw_dice, (list, tuple)):
+        if isinstance(raw_dice, str):
+            nums = re.findall(r"[1-6]", raw_dice)
+            if len(nums) >= 3:
+                dices = [int(n) for n in nums[:3]]
+        elif isinstance(raw_dice, (list, tuple)):
             for x in raw_dice[:3]:
                 try:
                     iv = int(x)
@@ -433,10 +481,11 @@ def _extract_rows(payload: Any) -> List[Dict[str, Any]]:
         if tx not in ("T", "X"):
             continue
 
-        pid = _parse_phien(
-            _pick(it, ("phien", "id", "session", "sessionId", "session_id", "round", "issue", "ky")),
-            idx,
-        )
+        # Bỏ qua dict không có id phiên thực sự nếu không có xúc xắc
+        if raw_id is None and len(dices) < 3:
+            continue
+
+        pid = _parse_phien(raw_id, idx)
         d1 = dices[0] if len(dices) >= 1 else None
         d2 = dices[1] if len(dices) >= 2 else None
         d3 = dices[2] if len(dices) >= 3 else None
@@ -488,9 +537,17 @@ def _fetch(channel: str, force: bool = False) -> Optional[List[Dict[str, Any]]]:
     for base_url in urls:
         for attempt in range(1, HTTP_RETRIES + 1):
             try:
-                resp = _http.get(_with_cache_buster(base_url), headers=BROWSER_HEADERS, timeout=HTTP_TIMEOUT)
-                resp.raise_for_status()
-                fresh_rows = _extract_rows(resp.json())
+                try:
+                    resp = _http.get(_with_cache_buster(base_url), headers=BROWSER_HEADERS, timeout=HTTP_TIMEOUT)
+                    resp.raise_for_status()
+                except requests.exceptions.SSLError:
+                    resp = _http.get(_with_cache_buster(base_url), headers=BROWSER_HEADERS, timeout=HTTP_TIMEOUT, verify=False)
+                    resp.raise_for_status()
+                try:
+                    payload = resp.json()
+                except Exception:
+                    payload = json.loads(resp.text)
+                fresh_rows = _extract_rows(payload)
                 if fresh_rows:
                     with _cache_lock:
                         slot = _cache[channel]
@@ -557,10 +614,10 @@ def _build_predict(rows: List[Dict[str, Any]], include_algos: bool = False) -> D
 
 def _build_thongke(rows: List[Dict[str, Any]], pred_now: Dict[str, Any]) -> Dict[str, Any]:
     seq = [r["tx"] for r in rows]
-    if len(seq) <= 3:
+    if len(seq) <= 1:
         warmup = 1
-    elif len(seq) < 12:
-        warmup = 2
+    elif len(seq) < 10:
+        warmup = 1
     else:
         warmup = min(15, max(5, len(seq) // 3))
 
