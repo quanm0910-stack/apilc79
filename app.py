@@ -1,14 +1,21 @@
 # -*- coding: utf-8 -*-
 """
-LC79 Hu + MD5 API & Giao dien Neo Brutalism
-Thuat toan: 12-Algo Fast-Decay Precision (FDA / FDI)
+LC79 Hũ + MD5 API + Giao diện Neo Brutalism (Gộp vào 1 file app.py)
+GET routes:
+  - GET /                   : giao diện web Neo Brutalism
+  - GET /api/status         : JSON trạng thái & danh sách route
+  - GET /api/hu             : dự đoán bàn Hũ
+  - GET /api/hu/thongke     : thống kê đúng/sai bàn Hũ (lịch sử > 10 phiên)
+  - GET /api/hu/history     : lịch sử phiên bàn Hũ
+  - GET /api/md5            : dự đoán bàn MD5
+  - GET /api/md5/thongke    : thống kê đúng/sai bàn MD5 (lịch sử > 10 phiên)
+  - GET /api/md5/history    : lịch sử phiên bàn MD5
 """
 
 import json
 import logging
 import os
 import re
-import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -16,42 +23,45 @@ import numpy as np
 import requests
 from flask import Flask, Response, render_template_string, request
 
-LC79_HU_UPSTREAM = [
-    u.strip()
-    for u in (
-        os.environ.get("LC79_HU_UPSTREAM", "").strip()
-        or os.environ.get("LC79_UPSTREAM", "").strip()
-        or "https://wtx.tele68.com/v1/tx/lite-sessions?cp=R&cl=R&pf=web&at=897ccdd1391cdbb50091fe7cd3283dd7"
-    ).split(",")
-    if u.strip()
-]
-LC79_MD5_UPSTREAM = [
-    u.strip()
-    for u in (
-        os.environ.get("LC79_MD5_UPSTREAM", "").strip()
-        or "https://wtxmd52.tele68.com/v1/txmd5/sessions?cp=R&cl=R&pf=web&at=897ccdd1391cdbb50091fe7cd3283dd7"
-    ).split(",")
-    if u.strip()
-]
+# ═══════════════════════════════════════════════════════
+# CẤU HÌNH UPSTREAM & SERVER
+# ═══════════════════════════════════════════════════════
+DEFAULT_AT = os.environ.get("LC79_AT", "897ccdd1391cdbb50091fe7cd3283dd7")
 
-CREDIT = os.environ.get("API_CREDIT", "@Joyboy36vn")
-TARGET_SESSIONS = max(20, min(int(os.environ.get("TX_TARGET_SESSIONS", "1000")), 3000))
-CACHE_TTL = float(os.environ.get("TX_CACHE_TTL", "2.5"))
+HU_UPSTREAM = os.environ.get(
+    "LC79_HU_UPSTREAM",
+    os.environ.get(
+        "LC79_THUONG_UPSTREAM",
+        f"https://wtx.tele68.com/v1/tx/lite-sessions?cp=R&cl=R&pf=web&at={DEFAULT_AT}",
+    ),
+)
+MD5_UPSTREAM = os.environ.get(
+    "LC79_MD5_UPSTREAM",
+    f"https://wtxmd52.tele68.com/v1/txmd5/sessions?cp=R&cl=R&pf=web&at={DEFAULT_AT}",
+)
+
+CREDIT = os.environ.get("API_CREDIT", "chủ nguồn api @Joyboy36vn")
+TARGET_SESSIONS = max(20, min(int(os.environ.get("TX_TARGET_SESSIONS", "400")), 2000))
+CACHE_TTL = float(os.environ.get("TX_CACHE_TTL", "4"))
 HTTP_TIMEOUT = float(os.environ.get("TX_HTTP_TIMEOUT", "20"))
 HTTP_RETRIES = int(os.environ.get("TX_HTTP_RETRIES", "2"))
 REVERSE_MODE = os.environ.get("REVERSE_MODE", "0").strip() in ("1", "true", "True")
 
+MIN_HIST_STATS = 10
+
 FDA = {
     "half_life": 8,
     "lambda": 0.5 ** (1.0 / 8),
-    "min_hist": 20,
+    "min_hist": 10,
     "threshold": 0.0,
     "prec_weight": 0.5,
 }
-FDI = FDA
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
-log = logging.getLogger("lc79-fda12-ui")
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+)
+log = logging.getLogger("lc79-app")
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -72,23 +82,6 @@ def favicon():
     return ("", 204)
 
 
-@app.route("/manifest.json", methods=["GET"])
-def manifest():
-    return _json_resp({
-        "name": "Tai Xiu AI • LC79",
-        "short_name": "LC79 AI",
-        "start_url": "/",
-        "display": "standalone",
-        "background_color": "#F0F0F0",
-        "theme_color": "#F0F0F0",
-    })
-
-
-@app.route("/sw.js", methods=["GET"])
-def sw():
-    return Response("self.addEventListener('fetch', function(e) {});", mimetype="application/javascript")
-
-
 def _json_resp(data: Any, status: int = 200) -> Response:
     return Response(
         json.dumps(data, ensure_ascii=False, indent=2),
@@ -97,6 +90,9 @@ def _json_resp(data: Any, status: int = 200) -> Response:
     )
 
 
+# ═══════════════════════════════════════════════════════
+# THUẬT TOÁN 12-ALGO FAST-DECAY PRECISION
+# ═══════════════════════════════════════════════════════
 def _to_bits(hist: List[str]) -> List[int]:
     return [1 if c == "T" else 0 for c in hist]
 
@@ -112,7 +108,7 @@ def _ema_fast_decay(bits: List[int], half_life: float) -> List[float]:
 
 
 def algo_1_markov(hist: List[str]) -> int:
-    if len(hist) < 2:
+    if len(hist) < 5:
         return 0
     cur = 1 if hist[-1] == "T" else 0
     trans = {0: [0, 0], 1: [0, 0]}
@@ -127,18 +123,19 @@ def algo_1_markov(hist: List[str]) -> int:
 
 
 def algo_2_ema(hist: List[str]) -> int:
-    if len(hist) < 3:
+    if len(hist) < 10:
         return 0
     bits = _to_bits(hist)
-    return 1 if _ema_fast_decay(bits, 5)[-1] > _ema_fast_decay(bits, 15)[-1] else -1
+    fast = _ema_fast_decay(bits, 5)[-1]
+    slow = _ema_fast_decay(bits, 15)[-1]
+    return 1 if fast > slow else -1
 
 
 def algo_3_rsi(hist: List[str], period: int = 14) -> int:
-    if len(hist) < 3:
+    if len(hist) < period + 1:
         return 0
-    w = min(period, len(hist) - 1)
     bits = _to_bits(hist)
-    d = np.diff(np.array(bits[-(w + 1):], dtype=float))
+    d = np.diff(np.array(bits[-(period + 1):], dtype=float))
     gain = float(np.mean(np.clip(d, 0, None)))
     loss = float(-np.mean(np.clip(d, None, 0)))
     if loss == 0:
@@ -163,19 +160,14 @@ def algo_4_streak(hist: List[str]) -> int:
 
 
 def algo_5_parity(hist: List[str]) -> int:
-    if len(hist) < 4:
+    if len(hist) < 6:
         return 0
-    sub = _to_bits(hist[-6:])
-    half = len(sub) / 2.0
-    if sum(sub) > half + 0.5:
-        return 1
-    if sum(sub) < half - 0.5:
-        return -1
-    return 0
+    par = _to_bits(hist[-6:])
+    return 1 if sum(par) >= 4 else (-1 if sum(par) <= 2 else 0)
 
 
 def algo_6_slope(hist: List[str]) -> int:
-    if len(hist) < 4:
+    if len(hist) < 10:
         return 0
     bits = np.array(_to_bits(hist[-10:]), dtype=float)
     x = np.arange(len(bits), dtype=float)
@@ -184,14 +176,14 @@ def algo_6_slope(hist: List[str]) -> int:
 
 
 def algo_7_volatility(hist: List[str]) -> int:
-    if len(hist) < 4:
+    if len(hist) < 10:
         return 0
     bits = _to_bits(hist[-10:])
     return 1 if float(np.std(bits)) > 0.45 else -1
 
 
 def algo_8_mode(hist: List[str]) -> int:
-    if len(hist) < 3:
+    if len(hist) < 20:
         return 0
     vals, counts = np.unique(_to_bits(hist[-20:]), return_counts=True)
     mode = int(vals[int(np.argmax(counts))])
@@ -199,7 +191,7 @@ def algo_8_mode(hist: List[str]) -> int:
 
 
 def algo_9_quantile(hist: List[str]) -> int:
-    if len(hist) < 4:
+    if len(hist) < 20:
         return 0
     bits = _to_bits(hist[-20:])
     cur = bits[-1]
@@ -208,23 +200,22 @@ def algo_9_quantile(hist: List[str]) -> int:
 
 
 def algo_10_momentum(hist: List[str]) -> int:
-    if len(hist) < 4:
+    if len(hist) < 6:
         return 0
     bits = _to_bits(hist)
-    idx = max(0, len(bits) - 6)
-    m = bits[-1] - bits[idx]
+    m = bits[-1] - bits[-6]
     return 1 if m > 0 else (-1 if m < 0 else 0)
 
 
 def algo_11_ratio(hist: List[str]) -> int:
-    if len(hist) < 4:
+    if len(hist) < 12:
         return 0
     ratio = float(np.mean(_to_bits(hist[-12:])))
     return 1 if ratio < 0.4 else (-1 if ratio > 0.6 else 0)
 
 
 def algo_12_ewma_precision(hist: List[str]) -> int:
-    if len(hist) < 2:
+    if len(hist) < 5:
         return 0
     bits = np.array(_to_bits(hist), dtype=float)
     n = len(bits)
@@ -238,63 +229,54 @@ def algo_12_ewma_precision(hist: List[str]) -> int:
 
 
 ALGO_12 = [
-    ("Markov Bac 1", algo_1_markov),
-    ("EMA Nhanh/Cham", algo_2_ema),
-    ("RSI 14", algo_3_rsi),
-    ("Be Bet (Streak)", algo_4_streak),
-    ("Chan Le 6 Phien", algo_5_parity),
-    ("Do Doc (Slope)", algo_6_slope),
-    ("Bien Dong (Std)", algo_7_volatility),
-    ("Mode 20 Phien", algo_8_mode),
-    ("Phan Vi (Quantile)", algo_9_quantile),
-    ("Dong Luong (Momentum)", algo_10_momentum),
-    ("Ty Le Dao (Ratio)", algo_11_ratio),
-    ("EWMA Precision", algo_12_ewma_precision),
+    algo_1_markov,
+    algo_2_ema,
+    algo_3_rsi,
+    algo_4_streak,
+    algo_5_parity,
+    algo_6_slope,
+    algo_7_volatility,
+    algo_8_mode,
+    algo_9_quantile,
+    algo_10_momentum,
+    algo_11_ratio,
+    algo_12_ewma_precision,
 ]
 
 
-def predict_fast_decay(
-    hist: List[str],
-    min_required: Optional[int] = None,
-) -> Tuple[Optional[str], float, List[Dict[str, Any]]]:
-    req = 1 if min_required is None else min_required
-    if len(hist) < req:
-        return (None, 0.0, [])
+def predict_fast_decay(hist: List[str]) -> Tuple[Optional[str], float]:
+    """Trả (pred 'T'/'X'/None, confidence 0..100)."""
+    min_h = min(FDA["min_hist"], max(6, len(hist)))
+    if len(hist) < min_h:
+        return (None, 0.0)
 
-    votes = np.array([fn(hist) for _, fn in ALGO_12], dtype=float)
+    votes = np.array([fn(hist) for fn in ALGO_12], dtype=float)
     ages = np.arange(len(votes) - 1, -1, -1, dtype=float)
     decay_w = FDA["lambda"] ** ages
     precision_w = np.abs(votes) + FDA["prec_weight"]
     w = decay_w * precision_w
     s = float(w.sum())
     if s == 0.0:
-        return (None, 0.0, [])
+        return (None, 0.0)
     w /= s
 
     score = float(np.sum(votes * w))
     conf = (score + 1.0) / 2.0
     pred = "T" if score >= FDA["threshold"] else "X"
+
     if REVERSE_MODE:
         pred = "X" if pred == "T" else "T"
 
-    details: List[Dict[str, Any]] = []
-    for idx, (name, _) in enumerate(ALGO_12):
-        v = int(votes[idx])
-        details.append({
-            "name": name,
-            "vote": "TAI" if v > 0 else ("XIU" if v < 0 else "HOA"),
-            "weight": round(float(w[idx]) * 100.0, 2),
-        })
-
-    return (pred, round(min(max(conf, 0.0), 0.99) * 100.0, 1), details)
+    return (pred, round(min(max(conf, 0.0), 0.99) * 100.0, 1))
 
 
+# ═══════════════════════════════════════════════════════
+# PARSE & FETCH UPSTREAM
+# ═══════════════════════════════════════════════════════
 _cache: Dict[str, Dict[str, Any]] = {
-    "hu": {"rows": [], "by_id": {}, "ts": 0.0, "last_error": None, "last_raw_preview": None},
-    "md5": {"rows": [], "by_id": {}, "ts": 0.0, "last_error": None, "last_raw_preview": None},
+    "hu": {"rows": None, "ts": 0.0},
+    "md5": {"rows": None, "ts": 0.0},
 }
-_cache_lock = threading.Lock()
-_http = requests.Session()
 
 BROWSER_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
@@ -302,11 +284,6 @@ BROWSER_HEADERS = {
     "Referer": "https://tele68.com/",
     "Origin": "https://tele68.com",
 }
-
-
-def _with_cache_buster(url: str) -> str:
-    sep = "&" if "?" in url else "?"
-    return f"{url}{sep}_t={int(time.time() * 1000)}"
 
 
 def _norm_tx(v: Any) -> Optional[str]:
@@ -333,86 +310,24 @@ def _norm_tx(v: Any) -> Optional[str]:
     return None
 
 
-def _pick(d: Dict[str, Any], keys: Tuple[str, ...]) -> Any:
-    low = {str(k).lower().replace("_", ""): v for k, v in d.items()}
-    for k in keys:
-        kl = k.lower().replace("_", "")
-        if kl in low and low[kl] not in (None, "", []):
-            return low[kl]
-    return None
-
-
-def _parse_phien(raw_id: Any, idx: int) -> Any:
-    if raw_id is None:
-        return idx + 1
-    m = re.search(r"\d+", str(raw_id))
-    if m:
-        return int(m.group(0))
-    return str(raw_id).strip() or (idx + 1)
-
-
 def _extract_rows(payload: Any) -> List[Dict[str, Any]]:
-    if isinstance(payload, str):
-        try:
-            payload = json.loads(payload)
-        except Exception:
-            return []
-
-    candidate_dicts: List[Dict[str, Any]] = []
-
+    items: List[Dict[str, Any]] = []
     if isinstance(payload, list):
-        for x in payload:
-            if isinstance(x, dict):
-                candidate_dicts.append(x)
+        items = [x for x in payload if isinstance(x, dict)]
     elif isinstance(payload, dict):
-        found_list = False
-        for key_path in (
-            ("list",), ("data",), ("history",), ("items",), ("records",), ("sessions",), ("rows",),
-            ("data", "list"), ("data", "items"), ("data", "history"), ("data", "records"), ("data", "sessions"),
-        ):
-            cur: Any = payload
-            ok = True
-            for kp in key_path:
-                if isinstance(cur, dict) and kp in cur:
-                    cur = cur[kp]
-                else:
-                    ok = False
-                    break
-            if ok and isinstance(cur, list) and cur and any(isinstance(i, dict) for i in cur):
-                candidate_dicts.extend([i for i in cur if isinstance(i, dict)])
-                found_list = True
-
-        def _walk(o: Any):
-            if isinstance(o, dict):
-                has_id = _pick(o, ("phien", "id", "session", "sessionId", "session_id", "round", "issue", "ky")) is not None
-                has_dice = _pick(o, ("xuc_xac", "xucxac", "dice", "dices", "xx", "dices_result")) is not None
-                has_res = _pick(o, ("ket_qua", "ketqua", "resultTruyenThong", "result", "kq", "tx", "taixiu", "side")) is not None
-                has_tot = _pick(o, ("tong", "total", "point", "diem", "sum", "score")) is not None
-                if (has_id and (has_dice or has_res or has_tot)) or (has_dice and (has_res or has_tot)):
-                    if o not in candidate_dicts:
-                        candidate_dicts.append(o)
-                for v in o.values():
-                    _walk(v)
-            elif isinstance(o, list):
-                for v in o:
-                    _walk(v)
-
-        if not found_list:
-            _walk(payload)
+        for k in ("list", "data", "history", "items", "records", "sessions"):
+            if isinstance(payload.get(k), list):
+                items = [x for x in payload[k] if isinstance(x, dict)]
+                break
 
     rows: List[Dict[str, Any]] = []
-    for idx, it in enumerate(candidate_dicts):
-        raw_id = _pick(it, ("phien", "id", "session", "sessionId", "session_id", "round", "issue", "ky"))
-        raw_res = _pick(it, ("ket_qua", "ketqua", "resultTruyenThong", "result", "kq", "tx", "taixiu", "side"))
+    for it in items:
+        raw_res = it.get("resultTruyenThong") or it.get("ket_qua") or it.get("result")
         tx = _norm_tx(raw_res)
 
         dices: List[int] = []
-        raw_dice = _pick(it, ("xuc_xac", "xucxac", "dice", "dices", "xx", "dices_result"))
-        if isinstance(raw_dice, str):
-            nums = re.findall(r"[1-6]", raw_dice)
-            if len(nums) >= 3:
-                dices = [int(n) for n in nums[:3]]
-        elif isinstance(raw_dice, (list, tuple)):
+        raw_dice = it.get("dices") or it.get("xuc_xac") or it.get("dice")
+        if isinstance(raw_dice, (list, tuple)):
             for x in raw_dice[:3]:
                 try:
                     iv = int(x)
@@ -420,26 +335,8 @@ def _extract_rows(payload: Any) -> List[Dict[str, Any]]:
                         dices.append(iv)
                 except Exception:
                     pass
-        if len(dices) < 3:
-            vals = []
-            for pfx in ("xuc_xac", "xucxac", "dice", "xx"):
-                tmp = []
-                for n in (1, 2, 3):
-                    v = _pick(it, (f"{pfx}{n}", f"{pfx}_{n}"))
-                    if v is not None:
-                        try:
-                            iv = int(v)
-                            if 1 <= iv <= 6:
-                                tmp.append(iv)
-                        except Exception:
-                            pass
-                if len(tmp) == 3:
-                    vals = tmp
-                    break
-            if vals:
-                dices = vals
 
-        raw_tot = _pick(it, ("tong", "total", "point", "diem", "sum", "score"))
+        raw_tot = it.get("point") if it.get("point") is not None else it.get("tong")
         tot: Optional[int] = None
         if raw_tot is not None:
             try:
@@ -453,16 +350,26 @@ def _extract_rows(payload: Any) -> List[Dict[str, Any]]:
             tx = "T" if tot >= 11 else "X"
         if tx not in ("T", "X"):
             continue
-        if raw_id is None and len(dices) < 3:
+
+        raw_id = it.get("id")
+        if raw_id is None:
+            for alt in ("phien", "session", "sessionId", "round"):
+                if it.get(alt) is not None:
+                    raw_id = it.get(alt)
+                    break
+
+        if raw_id is not None and str(raw_id).strip() != "":
+            m = re.search(r"\d+", str(raw_id))
+            pid: Any = int(m.group(0)) if m else str(raw_id).strip()
+        else:
             continue
 
-        pid = _parse_phien(raw_id, idx)
         d1 = dices[0] if len(dices) >= 1 else None
         d2 = dices[1] if len(dices) >= 2 else None
         d3 = dices[2] if len(dices) >= 3 else None
         chi_tiet = f"{d1}-{d2}-{d3}" if (d1 is not None and d2 is not None and d3 is not None) else ""
         ket_qua_label = "Tài" if tx == "T" else "Xỉu"
-        thoi_gian = str(_pick(it, ("thoi_gian", "thoigian", "time", "created_at", "timestamp", "date")) or "")
+        thoi_gian = str(it.get("thoi_gian") or it.get("time") or "")
 
         rows.append({
             "phien": pid,
@@ -492,64 +399,41 @@ def _extract_rows(payload: Any) -> List[Dict[str, Any]]:
 
 
 def _fetch(channel: str, force: bool = False) -> Optional[List[Dict[str, Any]]]:
-    urls = LC79_HU_UPSTREAM if channel == "hu" else LC79_MD5_UPSTREAM
+    base_url = HU_UPSTREAM if channel == "hu" else MD5_UPSTREAM
+    slot = _cache[channel]
     now = time.time()
 
-    with _cache_lock:
-        slot = _cache[channel]
-        if not force and slot["rows"] and (now - slot["ts"]) < CACHE_TTL:
-            return list(slot["rows"])
-        fallback_rows = list(slot["rows"]) if slot["rows"] else None
+    if not force and slot["rows"] is not None and (now - slot["ts"]) < CACHE_TTL:
+        return slot["rows"]
 
-    if not urls:
-        return fallback_rows
+    if not base_url:
+        return slot["rows"]
 
-    last_err = "Upstream trong"
-    for base_url in urls:
-        for attempt in range(1, HTTP_RETRIES + 1):
-            try:
-                try:
-                    resp = _http.get(_with_cache_buster(base_url), headers=BROWSER_HEADERS, timeout=HTTP_TIMEOUT)
-                    resp.raise_for_status()
-                except requests.exceptions.SSLError:
-                    resp = _http.get(_with_cache_buster(base_url), headers=BROWSER_HEADERS, timeout=HTTP_TIMEOUT, verify=False)
-                    resp.raise_for_status()
-                raw_txt = resp.text
-                try:
-                    payload = resp.json()
-                except Exception:
-                    payload = json.loads(raw_txt)
-                fresh_rows = _extract_rows(payload)
-                with _cache_lock:
-                    _cache[channel]["last_raw_preview"] = raw_txt[:1500]
-                if fresh_rows:
-                    with _cache_lock:
-                        slot = _cache[channel]
-                        by_id: Dict[str, Dict[str, Any]] = slot["by_id"]
-                        for r in fresh_rows:
-                            by_id[str(r["phien"])] = r
-                        merged = list(by_id.values())
-                        if all(isinstance(r["phien"], int) for r in merged):
-                            merged.sort(key=lambda r: r["phien"])
-                        if len(merged) > TARGET_SESSIONS:
-                            merged = merged[-TARGET_SESSIONS:]
-                            slot["by_id"] = {str(r["phien"]): r for r in merged}
-                        slot["rows"] = merged
-                        slot["ts"] = time.time()
-                        slot["last_error"] = None
-                        return list(merged)
-                last_err = "Khong parse duoc phien hop le tu upstream"
-            except Exception as exc:
-                last_err = f"{type(exc).__name__}: {exc}"
-                log.warning("[lc79:%s] url attempt %d failed: %s", channel, attempt, last_err)
-                if attempt < HTTP_RETRIES:
-                    time.sleep(0.5 * attempt)
+    sep = "&" if "?" in base_url else "?"
+    url = f"{base_url}{sep}_t={int(now * 1000)}"
 
-    with _cache_lock:
-        _cache[channel]["last_error"] = last_err
-        return list(_cache[channel]["rows"]) if _cache[channel]["rows"] else None
+    for attempt in range(1, HTTP_RETRIES + 1):
+        try:
+            resp = requests.get(url, headers=BROWSER_HEADERS, timeout=HTTP_TIMEOUT)
+            resp.raise_for_status()
+            rows = _extract_rows(resp.json())
+            if rows:
+                if len(rows) > TARGET_SESSIONS:
+                    rows = rows[-TARGET_SESSIONS:]
+                slot["rows"] = rows
+                slot["ts"] = now
+                return rows
+        except Exception as exc:
+            log.warning("[%s] attempt %d failed: %s", channel, attempt, type(exc).__name__)
+            if attempt < HTTP_RETRIES:
+                time.sleep(0.5 * attempt)
+
+    return slot["rows"]
 
 
+# ═══════════════════════════════════════════════════════
+# BUILD JSON THEO MẪU HITCLUB
+# ═══════════════════════════════════════════════════════
 def _next_phien(phien_val: Any) -> Any:
     if isinstance(phien_val, int):
         return phien_val + 1
@@ -557,15 +441,15 @@ def _next_phien(phien_val: Any) -> Any:
     return (int(m.group(0)) + 1) if m else None
 
 
-def _build_predict(rows: List[Dict[str, Any]], include_algos: bool = False) -> Dict[str, Any]:
+def _build_predict(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     last = rows[-1]
     seq = [r["tx"] for r in rows]
-    pred_tx, ti_le, algos = predict_fast_decay(seq, min_required=1)
+    pred_tx, ti_le = predict_fast_decay(seq)
     if pred_tx is None:
         pred_tx = "T" if seq.count("T") >= seq.count("X") else "X"
         ti_le = 50.0
 
-    res = {
+    return {
         "phien": last["phien"],
         "ket_qua": "TÀI" if last["tx"] == "T" else "XỈU",
         "chi_tiet": last["chi_tiet"],
@@ -573,23 +457,31 @@ def _build_predict(rows: List[Dict[str, Any]], include_algos: bool = False) -> D
         "phien du doan": _next_phien(last["phien"]),
         "du_doan": "TAI" if pred_tx == "T" else "XIU",
         "ti_le": ti_le,
-        "cau": "".join(seq[-20:]),
+        "cau": "".join(seq[-15:]),
+        "credit": CREDIT,
     }
-    if include_algos:
-        res["algos"] = algos
-    return res
 
 
 def _build_thongke(rows: List[Dict[str, Any]], pred_now: Dict[str, Any]) -> Dict[str, Any]:
     seq = [r["tx"] for r in rows]
-    warmup = 1 if len(seq) < 10 else min(15, max(5, len(seq) // 3))
+
+    # Lịch sử trên 10 phiên mới lụm thống kê
+    if len(seq) <= MIN_HIST_STATS:
+        return {
+            "tong_phien": len(rows),
+            "dung": 0,
+            "sai": 0,
+            "ty_le_dung": 0.0,
+            "danh_sach": [],
+        }
+
     dung = 0
     sai = 0
     evals: List[Dict[str, Any]] = []
 
-    for i in range(warmup, len(seq)):
+    for i in range(MIN_HIST_STATS, len(seq)):
         sub = seq[:i]
-        p_tx, conf, _ = predict_fast_decay(sub, min_required=1)
+        p_tx, conf = predict_fast_decay(sub)
         if p_tx is None:
             continue
         actual_tx = seq[i]
@@ -598,6 +490,7 @@ def _build_thongke(rows: List[Dict[str, Any]], pred_now: Dict[str, Any]) -> Dict
             dung += 1
         else:
             sai += 1
+
         actual_label = "TAI" if actual_tx == "T" else "XIU"
         evals.append({
             "phien du doan": rows[i]["phien"],
@@ -651,118 +544,301 @@ def _build_history(rows: List[Dict[str, Any]], limit_raw: Optional[str] = None) 
     ]
 
 
-@app.route("/api/lc79/<channel>/debug", methods=["GET"])
-def get_debug(channel: str):
-    ch = "md5" if channel.lower() == "md5" else "hu"
-    rows = _fetch(ch, force=(request.args.get("force") == "1"))
-    with _cache_lock:
-        slot = dict(_cache[ch])
+# ═══════════════════════════════════════════════════════
+# GIAO DIỆN NEO BRUTALISM
+# ═══════════════════════════════════════════════════════
+HTML_TEMPLATE = r"""
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>LC79 Tài Xỉu AI • Neo Brutalism</title>
+<meta name="theme-color" content="#F0F0F0">
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Space+Mono:wght@700&display=swap');
+*{box-sizing:border-box;margin:0;padding:0;font-family:'Space Mono','Courier New',monospace;user-select:none;-webkit-user-select:none;}
+html,body{width:100%;height:100%;overflow-x:hidden;background:#F0F0F0;}
+body{padding:16px 12px 40px;display:flex;justify-content:center;}
+
+.wrap{width:100%;max-width:480px;}
+
+.brand{text-align:center;margin-bottom:14px;}
+.brand h1{font-size:22px;font-weight:900;letter-spacing:2px;text-transform:uppercase;background:#FFFF00;display:inline-block;padding:6px 14px;border:3px solid #000;box-shadow:4px 4px 0 #000;}
+.brand p{font-size:10px;color:#555;margin-top:8px;font-weight:700;letter-spacing:1px;text-transform:uppercase;}
+
+.tabs{display:flex;gap:0;margin-bottom:14px;border:3px solid #000;box-shadow:4px 4px 0 #000;}
+.tab{flex:1;padding:12px 10px;text-align:center;font-size:12px;font-weight:900;letter-spacing:.5px;cursor:pointer;color:#000;background:#FFF;text-transform:uppercase;transition:.15s;}
+.tab.active{background:#00FF00;}
+.tab+.tab{border-left:3px solid #000;}
+
+.card{background:#FFF;border:3px solid #000;box-shadow:6px 6px 0 #000;padding:16px;margin-bottom:14px;}
+.pred-label{font-size:10px;color:#000;text-transform:uppercase;letter-spacing:2px;text-align:center;margin-bottom:12px;font-weight:900;background:#FFFF00;display:inline-block;padding:3px 8px;border:2px solid #000;margin-left:50%;transform:translateX(-50%);}
+.pred-side{text-align:center;font-size:52px;font-weight:900;line-height:1;letter-spacing:3px;padding:8px 0;transition:.3s;}
+.pred-side.tai{color:#FF2222;text-shadow:3px 3px 0 #000;}
+.pred-side.xiu{color:#0066FF;text-shadow:3px 3px 0 #000;}
+.pred-side.waiting{font-size:18px;color:#888;letter-spacing:1px;}
+
+.conf-wrap{display:flex;align-items:center;justify-content:center;gap:10px;margin-top:12px;}
+.conf-chip{display:inline-flex;align-items:center;gap:8px;padding:6px 12px;background:#F0F0F0;border:2px solid #000;box-shadow:2px 2px 0 #000;}
+.conf-chip .lbl{font-size:10px;color:#000;text-transform:uppercase;letter-spacing:1px;font-weight:900;}
+.conf-chip .val{font-size:14px;font-weight:900;color:#000;}
+.conf-bar{width:90px;height:8px;background:#FFF;border:2px solid #000;overflow:hidden;}
+.conf-fill{height:100%;width:0%;background:#00FF00;transition:width .5s;}
+
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:16px;}
+.info{background:#F0F0F0;border:2px solid #000;padding:8px 10px;box-shadow:2px 2px 0 #000;}
+.info .k{font-size:9px;color:#000;text-transform:uppercase;letter-spacing:1px;font-weight:900;margin-bottom:3px;}
+.info .v{font-size:14px;font-weight:900;letter-spacing:.5px;color:#000;}
+.v.tai{color:#FF2222;}
+.v.xiu{color:#0066FF;}
+
+.cau-box{margin-top:16px;}
+.cau-title{font-size:10px;color:#000;text-transform:uppercase;letter-spacing:2px;font-weight:900;margin-bottom:8px;padding-left:8px;border-left:4px solid #000;}
+.cau-list{display:flex;flex-wrap:wrap;gap:4px;}
+.cau-cell{width:26px;height:26px;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:900;border:2px solid #000;}
+.cau-cell.t{background:#FF5555;color:#000;}
+.cau-cell.x{background:#55AAFF;color:#000;}
+
+.stats-box{margin-top:16px;padding:10px;background:#F0F0F0;border:2px solid #000;box-shadow:2px 2px 0 #000;}
+.stats-title{font-size:10px;color:#000;text-transform:uppercase;letter-spacing:2px;font-weight:900;margin-bottom:8px;padding-left:8px;border-left:4px solid #000;}
+.stats-row{display:flex;gap:6px;margin-bottom:8px;}
+.stat-pill{flex:1;text-align:center;padding:6px;background:#FFF;border:2px solid #000;box-shadow:2px 2px 0 #000;}
+.stat-pill .num{font-size:16px;font-weight:900;}
+.stat-pill .lbl{font-size:9px;color:#000;text-transform:uppercase;letter-spacing:.5px;margin-top:2px;font-weight:900;}
+.stat-pill.win .num{color:#00AA00;}
+.stat-pill.loss .num{color:#CC0000;}
+.stat-pill.rate .num{color:#FF8800;}
+
+.copy-btn{display:flex;align-items:center;justify-content:center;gap:8px;width:100%;margin-top:14px;padding:11px;background:#FFFF00;border:3px solid #000;color:#000;font-weight:900;font-size:13px;cursor:pointer;box-shadow:4px 4px 0 #000;text-transform:uppercase;}
+.copy-btn:active{transform:translate(4px,4px);box-shadow:0 0 0 #000;}
+
+.err{background:#FF5555;border:3px solid #000;color:#000;padding:10px 14px;font-size:12px;margin-bottom:12px;font-weight:900;box-shadow:4px 4px 0 #000;text-transform:uppercase;}
+.foot{text-align:center;font-size:11px;color:#555;margin-top:14px;font-weight:700;}
+.dot{display:inline-block;width:8px;height:8px;background:#00AA00;border:2px solid #000;margin-right:6px;vertical-align:middle;}
+.credit{margin-top:8px;font-size:11px;color:#000;font-weight:900;background:#FFFF00;display:inline-block;padding:3px 10px;border:2px solid #000;box-shadow:2px 2px 0 #000;}
+
+.toast{position:fixed;bottom:24px;left:50%;transform:translateX(-50%) translateY(80px);background:#000;color:#FFFF00;padding:12px 20px;border:3px solid #FFFF00;font-size:13px;font-weight:900;box-shadow:4px 4px 0 #FFFF00;opacity:0;transition:.3s;z-index:9999;pointer-events:none;text-transform:uppercase;max-width:90%;}
+.toast.show{opacity:1;transform:translateX(-50%) translateY(0);}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="brand">
+    <h1>🎲 LC79 TÀI XỈU AI</h1>
+    <p>12-Algo Fast-Decay • Neo Brutalism</p>
+  </div>
+
+  <div class="tabs">
+    <div class="tab active" data-bang="hu" onclick="switchTab('hu')">🎯 HŨ</div>
+    <div class="tab" data-bang="md5" onclick="switchTab('md5')">💎 MD5</div>
+  </div>
+
+  <div id="errorBox"></div>
+
+  <div class="card">
+    <div class="pred-label">▸ Dự Đoán Phiên Tiếp ◂</div>
+    <div id="predSide" class="pred-side waiting">Đang tải...</div>
+    <div class="conf-wrap" id="confWrap" style="display:none">
+      <div class="conf-chip">
+        <span class="lbl">Tin cậy</span>
+        <div class="conf-bar"><div class="conf-fill" id="confFill"></div></div>
+        <span class="val" id="confVal">0%</span>
+      </div>
+    </div>
+
+    <div class="grid">
+      <div class="info"><div class="k">Phiên dự đoán</div><div class="v" id="phienDuDoan">--</div></div>
+      <div class="info"><div class="k">Phiên trước</div><div class="v" id="phien">--</div></div>
+      <div class="info"><div class="k">Kết quả trước</div><div class="v" id="ketqua">--</div></div>
+      <div class="info"><div class="k">Xúc xắc / Tổng</div><div class="v" id="xucxac">--</div></div>
+    </div>
+
+    <div class="cau-box">
+      <div class="cau-title">CẦU 15 PHIÊN</div>
+      <div class="cau-list" id="cauList"></div>
+    </div>
+
+    <div class="stats-box">
+      <div class="stats-title">THỐNG KÊ (>10 PHIÊN)</div>
+      <div class="stats-row">
+        <div class="stat-pill win"><div class="num" id="stWin">0</div><div class="lbl">Đúng</div></div>
+        <div class="stat-pill loss"><div class="num" id="stLoss">0</div><div class="lbl">Sai</div></div>
+        <div class="stat-pill rate"><div class="num" id="stRate">0%</div><div class="lbl">Tỉ lệ</div></div>
+      </div>
+    </div>
+
+    <button class="copy-btn" onclick="copyResult()">📋 Copy Kết Quả</button>
+  </div>
+
+  <div class="foot">
+    <div><span class="dot"></span>Auto 1s</div>
+    <div class="credit" id="credit"></div>
+  </div>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<script>
+let currentBang = 'hu';
+
+function showToast(msg) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.classList.add('show');
+  setTimeout(() => t.classList.remove('show'), 2500);
+}
+
+function switchTab(bang) {
+  if (bang === currentBang) return;
+  currentBang = bang;
+  document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.bang === bang));
+  const p = document.getElementById('predSide');
+  p.className = 'pred-side waiting';
+  p.textContent = 'Đang tải...';
+  document.getElementById('confWrap').style.display = 'none';
+  fetchData();
+}
+
+function copyResult() {
+  const p = document.getElementById('predSide').textContent;
+  const ph = document.getElementById('phienDuDoan').textContent;
+  const conf = document.getElementById('confVal').textContent;
+  if (p === 'Đang tải...' || p === 'Đang chờ...') return;
+  const text = `LC79 ${currentBang.toUpperCase()} | Phiên ${ph} | ${p} | Tin cậy: ${conf}`;
+  navigator.clipboard.writeText(text).then(() => showToast('✅ Đã copy: ' + text));
+}
+
+async function fetchData() {
+  const base = currentBang === 'md5' ? '/api/md5' : '/api/hu';
+  try {
+    const [rPred, rStats] = await Promise.all([
+      fetch(base),
+      fetch(base + '/thongke'),
+    ]);
+    const d = await rPred.json();
+    const s = await rStats.json();
+    if (d.success === false) {
+      document.getElementById('errorBox').innerHTML = `<div class="err">⚠️ ${d.error || 'Lỗi dữ liệu'}</div>`;
+      return;
+    }
+    document.getElementById('errorBox').innerHTML = '';
+    render(d, s);
+  } catch (e) {
+    document.getElementById('errorBox').innerHTML = '<div class="err">⚠️ Không kết nối server</div>';
+  }
+}
+
+function render(d, s) {
+  const p = document.getElementById('predSide');
+  p.textContent = d.du_doan === 'TAI' ? 'TÀI' : 'XỈU';
+  p.className = 'pred-side ' + (d.du_doan === 'TAI' ? 'tai' : 'xiu');
+
+  document.getElementById('confWrap').style.display = 'flex';
+  const rate = Number(d.ti_le || 0);
+  document.getElementById('confVal').textContent = rate + '%';
+  document.getElementById('confFill').style.width = Math.min(100, Math.max(0, rate)) + '%';
+
+  document.getElementById('phienDuDoan').textContent = '#' + (d['phien du doan'] ?? '--');
+  document.getElementById('phien').textContent = '#' + (d.phien ?? '--');
+
+  const kq = document.getElementById('ketqua');
+  kq.textContent = d.ket_qua || '--';
+  kq.className = 'v ' + (d.ket_qua === 'TÀI' ? 'tai' : 'xiu');
+
+  document.getElementById('xucxac').textContent = `${d.chi_tiet || '--'} (${d.tong ?? '--'})`;
+  document.getElementById('credit').textContent = '👑 ' + (d.credit || '');
+
+  document.getElementById('cauList').innerHTML = (d.cau || '').split('').map(c =>
+    `<div class="cau-cell ${c === 'T' ? 't' : 'x'}">${c}</div>`
+  ).join('');
+
+  if (s && s.dung !== undefined) {
+    document.getElementById('stWin').textContent = s.dung || 0;
+    document.getElementById('stLoss').textContent = s.sai || 0;
+    document.getElementById('stRate').textContent = (s.ty_le_dung || 0) + '%';
+  }
+}
+
+fetchData();
+setInterval(fetchData, 1000);
+</script>
+</body>
+</html>
+"""
+
+
+# ═══════════════════════════════════════════════════════
+# GET ROUTES (GIAO DIỆN + HŨ & MD5)
+# ═══════════════════════════════════════════════════════
+@app.route("/", methods=["GET"])
+def home():
+    return render_template_string(HTML_TEMPLATE)
+
+
+@app.route("/api/status", methods=["GET"])
+def index():
     return _json_resp({
-        "channel": ch,
-        "upstreams": LC79_HU_UPSTREAM if ch == "hu" else LC79_MD5_UPSTREAM,
-        "count": len(rows or []),
-        "last_error": slot.get("last_error"),
-        "last_raw_preview": slot.get("last_raw_preview"),
-        "latest_5": (rows or [])[-5:],
+        "status": "online",
+        "game": "LC79",
+        "algorithm": "12-Algo Fast-Decay Precision",
+        "routes": {
+            "hu": ["/api/hu", "/api/hu/thongke", "/api/hu/history"],
+            "md5": ["/api/md5", "/api/md5/thongke", "/api/md5/history"],
+        },
     })
 
 
-def _predict_response(channel: str):
-    rows = _fetch(channel, force=(request.args.get("force") == "1"))
+@app.route("/api/hu", methods=["GET"])
+def get_hu():
+    rows = _fetch("hu", force=(request.args.get("force") == "1"))
     if not rows:
-        with _cache_lock:
-            reason = _cache[channel].get("last_error")
-        msg = f"Khong lay duoc du lieu LC79 {channel.upper()}"
-        if reason:
-            msg = f"{msg} ({reason})"
-        return _json_resp({"success": False, "error": msg}, status=502)
-    return _json_resp(_build_predict(rows, include_algos=(request.args.get("detail") == "1")))
+        return _json_resp({"success": False, "error": "Không lấy được dữ liệu Hũ LC79"}, status=502)
+    return _json_resp(_build_predict(rows))
 
 
-def _thongke_response(channel: str):
-    rows = _fetch(channel, force=(request.args.get("force") == "1"))
+@app.route("/api/hu/thongke", methods=["GET"])
+def get_hu_thongke():
+    rows = _fetch("hu", force=(request.args.get("force") == "1"))
     if not rows:
-        return _json_resp({"success": False, "error": f"Khong lay duoc du lieu LC79 {channel.upper()}"}, status=502)
+        return _json_resp({"success": False, "error": "Không lấy được dữ liệu Hũ LC79"}, status=502)
     pred_now = _build_predict(rows)
     return _json_resp(_build_thongke(rows, pred_now))
 
 
-def _history_response(channel: str):
-    rows = _fetch(channel, force=(request.args.get("force") == "1"))
+@app.route("/api/hu/history", methods=["GET"])
+def get_hu_history():
+    rows = _fetch("hu", force=(request.args.get("force") == "1"))
     if not rows:
-        return _json_resp({"success": False, "error": f"Khong lay duoc du lieu LC79 {channel.upper()}"}, status=502)
+        return _json_resp({"success": False, "error": "Không lấy được dữ liệu Hũ LC79"}, status=502)
     return _json_resp(_build_history(rows, request.args.get("limit")))
 
 
-def _bundle_response(channel: str):
-    rows = _fetch(channel, force=(request.args.get("force") == "1"))
-    if not rows:
-        with _cache_lock:
-            reason = _cache[channel].get("last_error")
-        msg = f"Khong lay duoc du lieu LC79 {channel.upper()}"
-        if reason:
-            msg = f"{msg} ({reason})"
-        return _json_resp({"success": False, "error": msg}, status=502)
-    pred = _build_predict(rows, include_algos=(request.args.get("detail") == "1"))
-    tk = _build_thongke(rows, pred)
-    hist = _build_history(rows, request.args.get("limit"))
-    return _json_resp({
-        "success": True,
-        "channel": channel,
-        "history": hist,
-        "du_doan": pred,
-        "thongke": tk,
-    })
-
-
-@app.route("/api/lc79/hu", methods=["GET"])
-@app.route("/api/hu", methods=["GET"])
-def get_lc79_hu():
-    return _predict_response("hu")
-
-
-@app.route("/api/lc79/hu/thongke", methods=["GET"])
-@app.route("/api/hu/thongke", methods=["GET"])
-def get_lc79_hu_thongke():
-    return _thongke_response("hu")
-
-
-@app.route("/api/lc79/hu/history", methods=["GET"])
-@app.route("/api/hu/history", methods=["GET"])
-def get_lc79_hu_history():
-    return _history_response("hu")
-
-
-@app.route("/api/lc79/hu/all", methods=["GET"])
-@app.route("/api/hu/all", methods=["GET"])
-def get_lc79_hu_all():
-    return _bundle_response("hu")
-
-
-@app.route("/api/lc79/md5", methods=["GET"])
 @app.route("/api/md5", methods=["GET"])
-def get_lc79_md5():
-    return _predict_response("md5")
+def get_md5():
+    rows = _fetch("md5", force=(request.args.get("force") == "1"))
+    if not rows:
+        return _json_resp({"success": False, "error": "Không lấy được dữ liệu MD5 LC79"}, status=502)
+    return _json_resp(_build_predict(rows))
 
 
-@app.route("/api/lc79/md5/thongke", methods=["GET"])
 @app.route("/api/md5/thongke", methods=["GET"])
-def get_lc79_md5_thongke():
-    return _thongke_response("md5")
+def get_md5_thongke():
+    rows = _fetch("md5", force=(request.args.get("force") == "1"))
+    if not rows:
+        return _json_resp({"success": False, "error": "Không lấy được dữ liệu MD5 LC79"}, status=502)
+    pred_now = _build_predict(rows)
+    return _json_resp(_build_thongke(rows, pred_now))
 
 
-@app.route("/api/lc79/md5/history", methods=["GET"])
 @app.route("/api/md5/history", methods=["GET"])
-def get_lc79_md5_history():
-    return _history_response("md5")
-
-
-@app.route("/api/lc79/md5/all", methods=["GET"])
-@app.route("/api/md5/all", methods=["GET"])
-def get_lc79_md5_all():
-    return _bundle_response("md5")
+def get_md5_history():
+    rows = _fetch("md5", force=(request.args.get("force") == "1"))
+    if not rows:
+        return _json_resp({"success": False, "error": "Không lấy được dữ liệu MD5 LC79"}, status=502)
+    return _json_resp(_build_history(rows, request.args.get("limit")))
 
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
-    app.run(host="0.0.0.0", port=port, debug=False, threaded=True)
+    app.run(host="0.0.0.0", port=port, debug=False)
