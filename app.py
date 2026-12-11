@@ -1,39 +1,59 @@
 # -*- coding: utf-8 -*-
 """
-LC79 Hũ + MD5 API & Giao diện Studio v4.0
-Thuật toán: 12-Algo Fast-Decay Precision
+LC79 API (Hũ + MD5) — 12-Algo Fast-Decay Precision (Render Ready v4)
+GET routes:
+  - GET /                : giao diện web + trạng thái route (hoặc ?format=json)
+  - GET /api/hu          : dự đoán Hũ (bàn thường LC79)
+  - GET /api/hu/history  : lịch sử phiên gốc Hũ
+  - GET /api/hu/thongke  : thống kê dự đoán từng phiên Hũ
+  - GET /api/md5         : dự đoán MD5 (bàn MD5 LC79)
+  - GET /api/md5/history : lịch sử phiên gốc MD5
+  - GET /api/md5/thongke : thống kê dự đoán từng phiên MD5
 """
 
 import json
 import logging
 import os
 import re
-import time
 import threading
+import time
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import requests
-from flask import Flask, Response, render_template_string, request
+from flask import Flask, Response, request
 
 # ═══════════════════════════════════════════════════════
-# CẤU HÌNH UPSTREAM & SERVER (LC79)
+# CẤU HÌNH UPSTREAM LC79 (BÓC TÁCH TỪ NGUỒN GỐC -> RENDER)
 # ═══════════════════════════════════════════════════════
-LC79_HU_UPSTREAM = os.environ.get(
-    "LC79_HU_UPSTREAM",
-    "https://wtx.tele68.com/v1/tx/sessions",
-).strip()
-LC79_MD5_UPSTREAM = os.environ.get(
-    "LC79_MD5_UPSTREAM",
-    "https://wtxmd52.tele68.com/v1/txmd5/lite-sessions",
-).strip()
-CREDIT = os.environ.get("API_CREDIT", "@Joyboy36vn")
-TARGET_SESSIONS = max(20, min(int(os.environ.get("TX_TARGET_SESSIONS", "1000")), 3000))
-CACHE_TTL = float(os.environ.get("TX_CACHE_TTL", "1.5"))
-HTTP_TIMEOUT = float(os.environ.get("TX_HTTP_TIMEOUT", "15"))
+SOURCE_API_HU = [
+    u.strip()
+    for u in os.environ.get(
+        "LC79_HU_UPSTREAM",
+        os.environ.get(
+            "LC79_UPSTREAM",
+            "https://wtx.tele68.com/v1/tx/lite-sessions?cp=R&cl=R&pf=web&at=897ccdd1391cdbb50091fe7cd3283dd7",
+        ),
+    ).split(",")
+    if u.strip()
+]
+SOURCE_API_MD5 = [
+    u.strip()
+    for u in os.environ.get(
+        "LC79_MD5_UPSTREAM",
+        "https://wtxmd52.tele68.com/v1/txmd5/sessions?cp=R&cl=R&pf=web&at=897ccdd1391cdbb50091fe7cd3283dd7",
+    ).split(",")
+    if u.strip()
+]
+
+TARGET_SESSIONS = max(20, min(int(os.environ.get("TX_TARGET_SESSIONS", "400")), 2000))
+CACHE_TTL = float(os.environ.get("TX_CACHE_TTL", "4"))
+HTTP_TIMEOUT = float(os.environ.get("TX_HTTP_TIMEOUT", "20"))
 HTTP_RETRIES = int(os.environ.get("TX_HTTP_RETRIES", "2"))
-REVERSE_MODE = os.environ.get("REVERSE_MODE", "0").strip() in ("1", "true", "True")
+REVERSE_MODE = os.environ.get("REVERSE_MODE", "0").strip().lower() in ("1", "true", "yes", "on")
+ENABLE_BG_WORKER = os.environ.get("ENABLE_BG_WORKER", "1").strip().lower() in ("1", "true", "yes", "on")
+BG_INTERVAL = max(1.0, float(os.environ.get("BG_INTERVAL", "2.0")))
 
 FDA = {
     "half_life": 8,
@@ -47,7 +67,7 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
 )
-log = logging.getLogger("lc79-fda12-ui")
+log = logging.getLogger("lc79-fda12-render")
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -66,28 +86,6 @@ def add_headers(resp: Response) -> Response:
 @app.route("/favicon.ico", methods=["GET"])
 def favicon():
     return ("", 204)
-
-
-@app.route("/manifest.json", methods=["GET"])
-def manifest():
-    return _json_resp({
-        "name": "Tài Xỉu AI • LC79",
-        "short_name": "LC79 AI",
-        "start_url": "/",
-        "display": "standalone",
-        "background_color": "#07090f",
-        "theme_color": "#07090f",
-        "icons": [{
-            "src": "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>⚡</text></svg>",
-            "sizes": "192x192",
-            "type": "image/svg+xml",
-        }],
-    })
-
-
-@app.route("/sw.js", methods=["GET"])
-def sw():
-    return Response("self.addEventListener('fetch', function(e) {});", mimetype="application/javascript")
 
 
 def _json_resp(data: Any, status: int = 200) -> Response:
@@ -116,7 +114,7 @@ def _ema_fast_decay(bits: List[int], half_life: float) -> List[float]:
 
 
 def algo_1_markov(hist: List[str]) -> int:
-    if len(hist) < 2:
+    if len(hist) < 5:
         return 0
     cur = 1 if hist[-1] == "T" else 0
     trans = {0: [0, 0], 1: [0, 0]}
@@ -131,7 +129,7 @@ def algo_1_markov(hist: List[str]) -> int:
 
 
 def algo_2_ema(hist: List[str]) -> int:
-    if len(hist) < 3:
+    if len(hist) < 10:
         return 0
     bits = _to_bits(hist)
     fast = _ema_fast_decay(bits, 5)[-1]
@@ -140,11 +138,10 @@ def algo_2_ema(hist: List[str]) -> int:
 
 
 def algo_3_rsi(hist: List[str], period: int = 14) -> int:
-    if len(hist) < 3:
+    if len(hist) < period + 1:
         return 0
-    w = min(period, len(hist) - 1)
     bits = _to_bits(hist)
-    d = np.diff(np.array(bits[-(w + 1):], dtype=float))
+    d = np.diff(np.array(bits[-(period + 1):], dtype=float))
     gain = float(np.mean(np.clip(d, 0, None)))
     loss = float(-np.mean(np.clip(d, None, 0)))
     if loss == 0:
@@ -169,19 +166,14 @@ def algo_4_streak(hist: List[str]) -> int:
 
 
 def algo_5_parity(hist: List[str]) -> int:
-    if len(hist) < 4:
+    if len(hist) < 6:
         return 0
-    sub = _to_bits(hist[-6:])
-    half = len(sub) / 2.0
-    if sum(sub) > half + 0.5:
-        return 1
-    if sum(sub) < half - 0.5:
-        return -1
-    return 0
+    par = _to_bits(hist[-6:])
+    return 1 if sum(par) >= 4 else (-1 if sum(par) <= 2 else 0)
 
 
 def algo_6_slope(hist: List[str]) -> int:
-    if len(hist) < 4:
+    if len(hist) < 10:
         return 0
     bits = np.array(_to_bits(hist[-10:]), dtype=float)
     x = np.arange(len(bits), dtype=float)
@@ -190,14 +182,14 @@ def algo_6_slope(hist: List[str]) -> int:
 
 
 def algo_7_volatility(hist: List[str]) -> int:
-    if len(hist) < 4:
+    if len(hist) < 10:
         return 0
     bits = _to_bits(hist[-10:])
     return 1 if float(np.std(bits)) > 0.45 else -1
 
 
 def algo_8_mode(hist: List[str]) -> int:
-    if len(hist) < 3:
+    if len(hist) < 20:
         return 0
     vals, counts = np.unique(_to_bits(hist[-20:]), return_counts=True)
     mode = int(vals[int(np.argmax(counts))])
@@ -205,7 +197,7 @@ def algo_8_mode(hist: List[str]) -> int:
 
 
 def algo_9_quantile(hist: List[str]) -> int:
-    if len(hist) < 4:
+    if len(hist) < 20:
         return 0
     bits = _to_bits(hist[-20:])
     cur = bits[-1]
@@ -214,23 +206,22 @@ def algo_9_quantile(hist: List[str]) -> int:
 
 
 def algo_10_momentum(hist: List[str]) -> int:
-    if len(hist) < 4:
+    if len(hist) < 6:
         return 0
     bits = _to_bits(hist)
-    idx = max(0, len(bits) - 6)
-    m = bits[-1] - bits[idx]
+    m = bits[-1] - bits[-6]
     return 1 if m > 0 else (-1 if m < 0 else 0)
 
 
 def algo_11_ratio(hist: List[str]) -> int:
-    if len(hist) < 4:
+    if len(hist) < 12:
         return 0
     ratio = float(np.mean(_to_bits(hist[-12:])))
     return 1 if ratio < 0.4 else (-1 if ratio > 0.6 else 0)
 
 
 def algo_12_ewma_precision(hist: List[str]) -> int:
-    if len(hist) < 2:
+    if len(hist) < 5:
         return 0
     bits = np.array(_to_bits(hist), dtype=float)
     n = len(bits)
@@ -244,37 +235,35 @@ def algo_12_ewma_precision(hist: List[str]) -> int:
 
 
 ALGO_12 = [
-    ("Markov Bậc 1", algo_1_markov),
-    ("EMA Nhanh/Chậm", algo_2_ema),
-    ("RSI 14", algo_3_rsi),
-    ("Bẻ Bệt (Streak)", algo_4_streak),
-    ("Chẵn Lẻ 6 Phiên", algo_5_parity),
-    ("Độ Dốc (Slope)", algo_6_slope),
-    ("Biến Động (Std)", algo_7_volatility),
-    ("Mode 20 Phiên", algo_8_mode),
-    ("Phân Vị (Quantile)", algo_9_quantile),
-    ("Động Lượng (Momentum)", algo_10_momentum),
-    ("Tỷ Lệ Đảo (Ratio)", algo_11_ratio),
-    ("EWMA Precision", algo_12_ewma_precision),
+    algo_1_markov,
+    algo_2_ema,
+    algo_3_rsi,
+    algo_4_streak,
+    algo_5_parity,
+    algo_6_slope,
+    algo_7_volatility,
+    algo_8_mode,
+    algo_9_quantile,
+    algo_10_momentum,
+    algo_11_ratio,
+    algo_12_ewma_precision,
 ]
 
 
-def predict_fast_decay(
-    hist: List[str],
-    min_required: Optional[int] = None,
-) -> Tuple[Optional[str], float, List[Dict[str, Any]]]:
-    req = 1 if min_required is None else min_required
-    if len(hist) < req:
-        return (None, 0.0, [])
+def predict_fast_decay(hist: List[str]) -> Tuple[Optional[str], float]:
+    """Trả (pred 'T'/'X'/None, confidence 0..99.0)."""
+    min_h = min(FDA["min_hist"], max(6, len(hist)))
+    if len(hist) < min_h:
+        return (None, 0.0)
 
-    votes = np.array([fn(hist) for _, fn in ALGO_12], dtype=float)
+    votes = np.array([fn(hist) for fn in ALGO_12], dtype=float)
     ages = np.arange(len(votes) - 1, -1, -1, dtype=float)
     decay_w = FDA["lambda"] ** ages
     precision_w = np.abs(votes) + FDA["prec_weight"]
     w = decay_w * precision_w
     s = float(w.sum())
     if s == 0.0:
-        return (None, 0.0, [])
+        return (None, 0.0)
     w /= s
 
     score = float(np.sum(votes * w))
@@ -284,26 +273,31 @@ def predict_fast_decay(
     if REVERSE_MODE:
         pred = "X" if pred == "T" else "T"
 
-    details: List[Dict[str, Any]] = []
-    for idx, (name, _) in enumerate(ALGO_12):
-        v = int(votes[idx])
-        details.append({
-            "name": name,
-            "vote": "TÀI" if v > 0 else ("XỈU" if v < 0 else "HÒA"),
-            "weight": round(float(w[idx]) * 100.0, 2),
-        })
-
-    return (pred, round(min(max(conf, 0.0), 0.99) * 100.0, 1), details)
+    return (pred, round(min(max(conf, 0.0), 0.99) * 100.0, 1))
 
 
 # ═══════════════════════════════════════════════════════
-# PARSE, MERGE LỊCH SỬ TÍCH LŨY & FETCH UPSTREAM
+# BÓC TÁCH TỪ API GỐC LC79 -> CACHE TRÊN RAM CHO RENDER
 # ═══════════════════════════════════════════════════════
 _cache: Dict[str, Dict[str, Any]] = {
-    "hu": {"rows": [], "by_id": {}, "ts": 0.0, "error": None},
-    "md5": {"rows": [], "by_id": {}, "ts": 0.0, "error": None},
+    "hu": {
+        "rows": None,
+        "ts": 0.0,
+        "api_idx": 0,
+        "error": None,
+        "updated_at": None,
+    },
+    "md5": {
+        "rows": None,
+        "ts": 0.0,
+        "api_idx": 0,
+        "error": None,
+        "updated_at": None,
+    },
 }
-_cache_lock = threading.RLock()
+_cache_lock = threading.Lock()
+_http = requests.Session()
+_worker_started = False
 
 BROWSER_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
@@ -325,18 +319,7 @@ def _norm_tx(v: Any) -> Optional[str]:
             return "X"
         return None
     s = str(v).strip().upper()
-    s = (
-        s.replace("À", "A")
-        .replace("Á", "A")
-        .replace("Ả", "A")
-        .replace("Ã", "A")
-        .replace("Ạ", "A")
-        .replace("Ỉ", "I")
-        .replace("Ị", "I")
-        .replace("Ì", "I")
-        .replace("Í", "I")
-        .replace("Ĩ", "I")
-    )
+    s = s.replace("À", "A").replace("Ỉ", "I").replace("Ị", "I").replace("Ì", "I")
     if s in ("T", "TAI", "BIG", "1", "TRUE"):
         return "T"
     if s in ("X", "XIU", "SMALL", "0", "FALSE"):
@@ -366,27 +349,38 @@ def _parse_phien(raw_id: Any, idx: int) -> Any:
     return str(raw_id).strip() or (idx + 1)
 
 
+def _with_cache_buster(url: str) -> str:
+    sep = "&" if "?" in url else "?"
+    return f"{url}{sep}_t={int(time.time() * 1000)}"
+
+
 def _extract_rows(payload: Any) -> List[Dict[str, Any]]:
     items: List[Dict[str, Any]] = []
-
-    def _walk(o: Any):
-        if isinstance(o, dict):
-            items.append(o)
-            for v in o.values():
-                _walk(v)
-        elif isinstance(o, list):
-            for v in o:
-                _walk(v)
-
-    _walk(payload)
+    if isinstance(payload, list):
+        items = [x for x in payload if isinstance(x, dict)]
+    elif isinstance(payload, dict):
+        for k in ("list", "data", "history", "items", "records", "sessions"):
+            if isinstance(payload.get(k), list):
+                items = [x for x in payload[k] if isinstance(x, dict)]
+                break
+        if not items:
+            def _walk(o: Any):
+                if isinstance(o, dict):
+                    items.append(o)
+                    for v in o.values():
+                        _walk(v)
+                elif isinstance(o, list):
+                    for v in o:
+                        _walk(v)
+            _walk(payload)
 
     rows: List[Dict[str, Any]] = []
     for idx, it in enumerate(items):
-        raw_res = _pick(it, ("ket_qua", "ketqua", "resultTruyenThong", "result", "kq", "tx", "taixiu", "side"))
+        raw_res = _pick(it, ("ket_qua", "ketqua", "resultTruyenThong", "result", "kq", "tx", "taixiu"))
         tx = _norm_tx(raw_res)
 
         dices: List[int] = []
-        raw_dice = _pick(it, ("xuc_xac", "xucxac", "dice", "dices", "xx", "dices_result"))
+        raw_dice = _pick(it, ("xuc_xac", "xucxac", "dice", "dices", "xx"))
         if isinstance(raw_dice, (list, tuple)):
             for x in raw_dice[:3]:
                 try:
@@ -396,8 +390,7 @@ def _extract_rows(payload: Any) -> List[Dict[str, Any]]:
                 except Exception:
                     pass
         if len(dices) < 3:
-            vals = []
-            for pfx in ("xuc_xac", "xucxac", "dice", "dices", "xx"):
+            for pfx in ("xuc_xac", "xucxac", "dice", "xx"):
                 tmp = []
                 for n in (1, 2, 3):
                     v = _pick(it, (f"{pfx}{n}", f"{pfx}_{n}"))
@@ -409,12 +402,10 @@ def _extract_rows(payload: Any) -> List[Dict[str, Any]]:
                         except Exception:
                             pass
                 if len(tmp) == 3:
-                    vals = tmp
+                    dices = tmp
                     break
-            if vals:
-                dices = vals
 
-        raw_tot = _pick(it, ("tong", "total", "point", "diem", "sum", "score"))
+        raw_tot = _pick(it, ("tong", "total", "point", "diem", "sum"))
         tot: Optional[int] = None
         if raw_tot is not None:
             try:
@@ -430,7 +421,7 @@ def _extract_rows(payload: Any) -> List[Dict[str, Any]]:
             continue
 
         pid = _parse_phien(
-            _pick(it, ("phien", "id", "session", "sessionId", "session_id", "round", "issue", "ky")),
+            _pick(it, ("phien", "id", "session", "sessionId", "session_id", "round", "issue")),
             idx,
         )
         d1 = dices[0] if len(dices) >= 1 else None
@@ -438,7 +429,7 @@ def _extract_rows(payload: Any) -> List[Dict[str, Any]]:
         d3 = dices[2] if len(dices) >= 3 else None
         chi_tiet = f"{d1}-{d2}-{d3}" if (d1 is not None and d2 is not None and d3 is not None) else ""
         ket_qua_label = "Tài" if tx == "T" else "Xỉu"
-        thoi_gian = str(_pick(it, ("thoi_gian", "thoigian", "time", "created_at", "timestamp", "date")) or "")
+        thoi_gian = str(_pick(it, ("thoi_gian", "thoigian", "time", "created_at", "timestamp")) or "")
 
         rows.append({
             "phien": pid,
@@ -467,62 +458,83 @@ def _extract_rows(payload: Any) -> List[Dict[str, Any]]:
     return uniq
 
 
-def _fetch(channel: str, force: bool = False) -> Optional[List[Dict[str, Any]]]:
-    url = LC79_HU_UPSTREAM if channel == "hu" else LC79_MD5_UPSTREAM
+def _norm_channel(ch: Optional[str]) -> str:
+    val = (ch or "hu").strip().lower()
+    if val in ("md5", "bàn md5", "ban md5"):
+        return "md5"
+    return "hu"
+
+
+def _fetch(channel: str = "hu", force: bool = False) -> Optional[List[Dict[str, Any]]]:
+    ch = _norm_channel(channel)
+    apis = SOURCE_API_HU if ch == "hu" else SOURCE_API_MD5
+    now = time.time()
+
     with _cache_lock:
-        slot = _cache[channel]
-        now = time.time()
-        if not force and slot["rows"] and (now - slot["ts"]) < CACHE_TTL:
-            return list(slot["rows"])
-        existing_rows = list(slot["rows"])
-        existing_by_id = dict(slot["by_id"])
+        slot = _cache[ch]
+        if not force and slot["rows"] is not None and (now - slot["ts"]) < CACHE_TTL:
+            return slot["rows"]
+        start_idx = slot["api_idx"]
+        fallback_rows = slot["rows"]
 
-    if not url:
-        with _cache_lock:
-            slot["error"] = "Chưa cấu hình URL upstream"
-        return existing_rows or None
+    if not apis:
+        return fallback_rows
 
-    for attempt in range(1, HTTP_RETRIES + 1):
+    last_err: Optional[str] = None
+    for offset in range(len(apis)):
+        idx = (start_idx + offset) % len(apis)
+        base_url = apis[idx]
+        for attempt in range(1, HTTP_RETRIES + 1):
+            try:
+                resp = _http.get(_with_cache_buster(base_url), headers=BROWSER_HEADERS, timeout=HTTP_TIMEOUT)
+                resp.raise_for_status()
+                rows = _extract_rows(resp.json())
+                if rows:
+                    if len(rows) > TARGET_SESSIONS:
+                        rows = rows[-TARGET_SESSIONS:]
+                    with _cache_lock:
+                        slot = _cache[ch]
+                        slot["rows"] = rows
+                        slot["ts"] = time.time()
+                        slot["api_idx"] = idx
+                        slot["error"] = None
+                        slot["updated_at"] = datetime.now().strftime("%H:%M:%S • %d/%m/%Y")
+                    return rows
+                last_err = "Upstream LC79 trả về dữ liệu rỗng"
+            except Exception as exc:
+                last_err = f"{type(exc).__name__}"
+                log.warning("[lc79:%s] url#%d attempt %d failed: %s", ch, idx, attempt, last_err)
+                if attempt < HTTP_RETRIES:
+                    time.sleep(0.4 * attempt)
+
+    with _cache_lock:
+        _cache[ch]["error"] = last_err or "Không lấy được dữ liệu upstream LC79"
+        return _cache[ch]["rows"]
+
+
+def _realtime_worker() -> None:
+    while True:
         try:
-            sep = "&" if "?" in url else "?"
-            req_url = f"{url}{sep}_t={int(time.time() * 1000)}"
-            resp = requests.get(req_url, headers=BROWSER_HEADERS, timeout=HTTP_TIMEOUT)
-            resp.raise_for_status()
-            fresh_rows = _extract_rows(resp.json())
-            if fresh_rows:
-                by_id: Dict[str, Dict[str, Any]] = existing_by_id
-                for r in fresh_rows:
-                    by_id[str(r["phien"])] = r
-
-                merged = list(by_id.values())
-                if all(isinstance(r["phien"], int) for r in merged):
-                    merged.sort(key=lambda r: r["phien"])
-
-                if len(merged) > TARGET_SESSIONS:
-                    merged = merged[-TARGET_SESSIONS:]
-                    by_id = {str(r["phien"]): r for r in merged}
-
-                with _cache_lock:
-                    slot["by_id"] = by_id
-                    slot["rows"] = merged
-                    slot["ts"] = time.time()
-                    slot["error"] = None
-                return list(merged)
+            _fetch("hu", force=False)
+            _fetch("md5", force=False)
         except Exception as exc:
-            log.warning("[lc79:%s] attempt %d failed: %s", channel, attempt, type(exc).__name__)
-            if attempt < HTTP_RETRIES:
-                time.sleep(0.35 * attempt)
+            log.debug("background worker error: %s", exc)
+        time.sleep(BG_INTERVAL)
 
+
+def _ensure_worker() -> None:
+    global _worker_started
+    if not ENABLE_BG_WORKER or _worker_started:
+        return
     with _cache_lock:
-        if existing_rows:
-            slot["error"] = "Đang dùng dữ liệu cache tạm thời"
-        else:
-            slot["error"] = f"Không lấy được dữ liệu LC79 {channel.upper()}"
-    return existing_rows or None
+        if not _worker_started:
+            t = threading.Thread(target=_realtime_worker, daemon=True)
+            t.start()
+            _worker_started = True
 
 
 # ═══════════════════════════════════════════════════════
-# BUILD JSON (TƯƠNG THÍCH CẢ SCHEMA MỚI & CŨ)
+# BUILD JSON CHO LC79 (GIỮ CHUẨN /api/hu & /api/md5)
 # ═══════════════════════════════════════════════════════
 def _next_phien(phien_val: Any) -> Any:
     if isinstance(phien_val, int):
@@ -531,15 +543,15 @@ def _next_phien(phien_val: Any) -> Any:
     return (int(m.group(0)) + 1) if m else None
 
 
-def _build_predict(rows: List[Dict[str, Any]], include_algos: bool = False) -> Dict[str, Any]:
+def _build_predict(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     last = rows[-1]
     seq = [r["tx"] for r in rows]
-    pred_tx, ti_le, algos = predict_fast_decay(seq, min_required=1)
+    pred_tx, ti_le = predict_fast_decay(seq)
     if pred_tx is None:
         pred_tx = "T" if seq.count("T") >= seq.count("X") else "X"
         ti_le = 50.0
 
-    res: Dict[str, Any] = {
+    return {
         "phien": last["phien"],
         "ket_qua": "TÀI" if last["tx"] == "T" else "XỈU",
         "chi_tiet": last["chi_tiet"],
@@ -547,29 +559,21 @@ def _build_predict(rows: List[Dict[str, Any]], include_algos: bool = False) -> D
         "phien du doan": _next_phien(last["phien"]),
         "du_doan": "TAI" if pred_tx == "T" else "XIU",
         "ti_le": ti_le,
-        "cau": "".join(seq[-20:]),
+        "cau": "".join(seq[-15:]),
     }
-    if include_algos:
-        res["algos"] = algos
-    return res
 
 
 def _build_thongke(rows: List[Dict[str, Any]], pred_now: Dict[str, Any]) -> Dict[str, Any]:
     seq = [r["tx"] for r in rows]
-    if len(seq) <= 3:
-        warmup = 1
-    elif len(seq) < 12:
-        warmup = 2
-    else:
-        warmup = min(15, max(5, len(seq) // 3))
+    start_idx = max(1, min(FDA["min_hist"], len(seq) - 1))
 
     dung = 0
     sai = 0
     evals: List[Dict[str, Any]] = []
 
-    for i in range(warmup, len(seq)):
+    for i in range(start_idx, len(seq)):
         sub = seq[:i]
-        p_tx, conf, _ = predict_fast_decay(sub, min_required=1)
+        p_tx, conf = predict_fast_decay(sub)
         if p_tx is None:
             continue
         actual_tx = seq[i]
@@ -632,783 +636,221 @@ def _build_history(rows: List[Dict[str, Any]], limit_raw: Optional[str] = None) 
     ]
 
 
-def _build_v4_payload(channel: str, rows: Optional[List[Dict[str, Any]]], include_algos: bool = False) -> Dict[str, Any]:
-    """Schema JSON chuẩn hóa phân nhóm cho giao diện Studio mới & client v4."""
-    table_name = "BÀN HŨ LC79" if channel == "hu" else "BÀN MD5 LC79"
-    with _cache_lock:
-        err = _cache[channel].get("error")
-
-    if not rows:
-        return {
-            "ok": False,
-            "status": "waiting",
-            "table": {"code": channel, "name": table_name},
-            "message": "Đang chờ dữ liệu LC79...",
-            "error": err or f"Không lấy được dữ liệu LC79 {channel.upper()}",
-            "credit": CREDIT,
-        }
-
-    pred_raw = _build_predict(rows, include_algos=include_algos)
-    tk = _build_thongke(rows, pred_raw)
-    last = rows[-1]
-    cau_str = pred_raw.get("cau") or ""
-    cau_items = list(cau_str)
-
-    prev_status = "N/A"
-    ds = tk.get("danh_sach") or []
-    if len(ds) > 1 and ds[1].get("kết quả"):
-        prev_status = "ĐÚNG" if "✅" in ds[1]["kết quả"] else "SAI"
-
-    streak_type = None
-    streak_len = 0
-    recent_bools: List[bool] = []
-    for item in reversed(ds[1:]):
-        kq_txt = item.get("kết quả") or ""
-        if "✅" in kq_txt or "❌" in kq_txt:
-            ok = "✅" in kq_txt
-            recent_bools.append(ok)
-            if streak_type is None:
-                streak_type = "win" if ok else "loss"
-                streak_len = 1
-            elif (streak_type == "win") == ok:
-                streak_len += 1
-            else:
-                break
-
-    return {
-        "ok": True,
-        "status": "ok",
-        "table": {"code": channel, "name": table_name},
-        "prediction": {
-            "session": pred_raw["phien du doan"],
-            "side": pred_raw["du_doan"],
-            "label": "TÀI" if pred_raw["du_doan"] == "TAI" else "XỈU",
-            "confidence": pred_raw["ti_le"],
-            "previous_result": prev_status,
-            "algos": pred_raw.get("algos", []),
-        },
-        "last_round": {
-            "session": last["phien"],
-            "result": "TAI" if last["tx"] == "T" else "XIU",
-            "label": "TÀI" if last["tx"] == "T" else "XỈU",
-            "dice": last["xuc_xac"],
-            "dice_text": last["chi_tiet"] or "N/A",
-            "total": last["tong"],
-        },
-        "streak_history": {
-            "pattern": cau_str,
-            "items": cau_items,
-            "count": len(cau_items),
-            "cached_sessions": len(rows),
-        },
-        "stats": {
-            "win": tk["dung"],
-            "loss": tk["sai"],
-            "total": tk["dung"] + tk["sai"],
-            "rate": tk["ty_le_dung"],
-            "streak_type": streak_type,
-            "streak_len": streak_len,
-            "recent": recent_bools[-10:],
-        },
-        "updated_at": datetime.now().strftime("%H:%M:%S • %d/%m/%Y"),
-        "credit": CREDIT,
-        "error": err,
-    }
-
-
 # ═══════════════════════════════════════════════════════
-# GIAO DIỆN HTML MỚI (CYBER STUDIO v4.0 + MODAL 12 ALGO)
+# GIAO DIỆN WEB & GET ROUTES (/api/hu & /api/md5)
 # ═══════════════════════════════════════════════════════
 HTML_TEMPLATE = r"""<!DOCTYPE html>
-<html lang="vi" data-theme="dark">
+<html lang="vi">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<title>LC79 AI Studio • v4.0</title>
-<meta name="theme-color" content="#07090f">
-<link rel="manifest" href="/manifest.json">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@600;700;800&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>LC79 FDA-12 • Render API</title>
 <style>
-:root{
-  --bg:#07090f;
-  --surface:#0e121d;
-  --surface-2:#141a29;
-  --line:rgba(148,163,184,.14);
-  --text:#f1f5f9;
-  --muted:#94a3b8;
-  --tai:#fb7185;
-  --tai-bg:rgba(251,113,133,.14);
-  --tai-bd:rgba(251,113,133,.38);
-  --xiu:#38bdf8;
-  --xiu-bg:rgba(56,189,248,.14);
-  --xiu-bd:rgba(56,189,248,.38);
-  --accent:#818cf8;
-  --ok:#34d399;
-  --bad:#f87171;
-  --gold:#fbbf24;
-}
-[data-theme="light"]{
-  --bg:#f4f6fb;
-  --surface:#ffffff;
-  --surface-2:#eef2f8;
-  --line:rgba(15,23,42,.12);
-  --text:#0f172a;
-  --muted:#475569;
-  --tai:#e11d48;
-  --tai-bg:rgba(225,29,72,.1);
-  --tai-bd:rgba(225,29,72,.3);
-  --xiu:#0284c7;
-  --xiu-bg:rgba(2,132,199,.1);
-  --xiu-bd:rgba(2,132,199,.3);
-  --accent:#4f46e5;
-  --ok:#059669;
-  --bad:#dc2626;
-  --gold:#d97706;
-}
-*{margin:0;padding:0;box-sizing:border-box;-webkit-tap-highlight-color:transparent;}
-body{
-  font-family:'Plus Jakarta Sans',system-ui,sans-serif;
-  background:var(--bg);
-  color:var(--text);
-  min-height:100vh;
-  padding:16px 14px 44px;
-  display:flex;
-  justify-content:center;
-  transition:background .25s,color .25s;
-}
-.mono{font-family:'JetBrains Mono',monospace;font-variant-numeric:tabular-nums;}
-.app{width:100%;max-width:460px;display:flex;flex-direction:column;gap:12px;}
-
-.topbar{
-  display:flex;align-items:center;justify-content:space-between;
-  padding:10px 14px;border-radius:16px;
-  background:var(--surface);border:1px solid var(--line);
-}
-.brand{display:flex;align-items:center;gap:10px;}
-.brand-badge{
-  width:34px;height:34px;border-radius:10px;
-  display:grid;place-items:center;font-size:17px;
-  background:linear-gradient(135deg,var(--accent),#06b6d4);
-  color:#fff;font-weight:800;
-}
-.brand-title{font-size:15px;font-weight:800;letter-spacing:.3px;}
-.brand-sub{font-size:11px;color:var(--muted);}
-.actions{display:flex;gap:6px;}
-.tool-btn{
-  width:34px;height:34px;border-radius:10px;
-  border:1px solid var(--line);background:var(--surface-2);
-  color:var(--text);font-size:14px;cursor:pointer;
-  display:grid;place-items:center;transition:.15s;
-}
-.tool-btn.active{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent);}
-
-.seg-wrap{
-  display:grid;grid-template-columns:1fr 1fr;gap:6px;
-  padding:5px;border-radius:14px;
-  background:var(--surface);border:1px solid var(--line);
-}
-.seg-btn{
-  padding:10px;border:none;border-radius:10px;
-  background:transparent;color:var(--muted);
-  font-family:inherit;font-size:12px;font-weight:800;
-  cursor:pointer;transition:.18s;
-}
-.seg-btn.active{
-  background:var(--surface-2);color:var(--text);
-  box-shadow:inset 0 0 0 1px var(--line);
-}
-
-.alert{
-  padding:10px 12px;border-radius:12px;
-  background:rgba(248,113,113,.12);border:1px solid rgba(248,113,113,.35);
-  color:var(--bad);font-size:12px;font-weight:700;
-}
-
-.hero{
-  padding:18px;border-radius:20px;
-  background:var(--surface);border:1px solid var(--line);
-  display:flex;flex-direction:column;gap:14px;
-}
-.hero-head{
-  display:flex;align-items:center;justify-content:space-between;
-  font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.8px;
-}
-.live-pill{
-  display:inline-flex;align-items:center;gap:6px;
-  padding:4px 9px;border-radius:999px;
-  background:var(--surface-2);border:1px solid var(--line);
-  color:var(--text);font-size:11px;font-weight:700;
-}
-.live-dot{width:7px;height:7px;border-radius:50%;background:var(--ok);}
-
-.pred-main{
-  display:flex;align-items:center;justify-content:space-between;gap:12px;
-  padding:14px 16px;border-radius:16px;
-  background:var(--surface-2);border:1px solid var(--line);
-}
-.pred-main.tai{background:var(--tai-bg);border-color:var(--tai-bd);}
-.pred-main.xiu{background:var(--xiu-bg);border-color:var(--xiu-bd);}
-.pred-word{font-size:38px;font-weight:800;line-height:1.05;letter-spacing:1px;}
-.pred-main.tai .pred-word{color:var(--tai);}
-.pred-main.xiu .pred-word{color:var(--xiu);}
-.pred-meta{text-align:right;}
-.conf-num{font-size:22px;font-weight:800;}
-.conf-caption{font-size:11px;color:var(--muted);}
-
-.meter{height:7px;border-radius:999px;background:var(--surface-2);overflow:hidden;border:1px solid var(--line);}
-.meter-bar{height:100%;width:0%;background:linear-gradient(90deg,var(--xiu),var(--accent),var(--tai));transition:width .35s ease;}
-
-.metrics{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;}
-.tile{
-  padding:10px 11px;border-radius:14px;
-  background:var(--surface-2);border:1px solid var(--line);
-}
-.tile-k{font-size:10px;color:var(--muted);font-weight:700;text-transform:uppercase;letter-spacing:.5px;}
-.tile-v{margin-top:4px;font-size:14px;font-weight:800;}
-.tile-v.tai{color:var(--tai);}
-.tile-v.xiu{color:var(--xiu);}
-.tile-v.ok{color:var(--ok);}
-.tile-v.bad{color:var(--bad);}
-
-.panel{
-  padding:14px 16px;border-radius:18px;
-  background:var(--surface);border:1px solid var(--line);
-}
-.panel-top{
-  display:flex;align-items:center;justify-content:space-between;
-  margin-bottom:10px;
-}
-.panel-title{font-size:11px;font-weight:800;color:var(--muted);text-transform:uppercase;letter-spacing:.9px;}
-.chips{display:flex;flex-wrap:wrap;gap:5px;}
-.chip{
-  width:25px;height:25px;border-radius:8px;
-  display:grid;place-items:center;font-size:11px;font-weight:800;
-  border:1px solid var(--line);
-}
-.chip.t{background:var(--tai-bg);border-color:var(--tai-bd);color:var(--tai);}
-.chip.x{background:var(--xiu-bg);border-color:var(--xiu-bd);color:var(--xiu);}
-
-.stat-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:10px;}
-.stat-box{
-  padding:9px;border-radius:12px;text-align:center;
-  background:var(--surface-2);border:1px solid var(--line);
-}
-.stat-val{font-size:17px;font-weight:800;}
-.stat-val.w{color:var(--ok);}
-.stat-val.l{color:var(--bad);}
-.stat-val.r{color:var(--gold);}
-.stat-lbl{font-size:10px;color:var(--muted);font-weight:700;text-transform:uppercase;margin-top:2px;}
-
-.recent-row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;}
-.streak-tag{
-  padding:4px 10px;border-radius:999px;font-size:11px;font-weight:800;
-  background:var(--surface-2);border:1px solid var(--line);
-}
-.dots{display:flex;gap:4px;}
-.dot-cell{
-  width:20px;height:20px;border-radius:6px;
-  display:grid;place-items:center;font-size:10px;font-weight:800;
-}
-.dot-cell.ok{background:rgba(52,211,153,.16);color:var(--ok);border:1px solid rgba(52,211,153,.35);}
-.dot-cell.bad{background:rgba(248,113,113,.16);color:var(--bad);border:1px solid rgba(248,113,113,.35);}
-
-.btn-row{display:grid;grid-template-columns:1fr 1fr;gap:8px;}
-.copy-cta{
-  width:100%;padding:12px;border-radius:14px;
-  border:1px solid var(--line);background:var(--surface-2);
-  color:var(--text);font-family:inherit;font-size:12px;font-weight:800;
-  cursor:pointer;transition:.15s;
-}
-.copy-cta:hover{border-color:var(--accent);}
-
-.api-box{
-  padding:12px 14px;border-radius:16px;
-  background:var(--surface);border:1px solid var(--line);font-size:11px;
-}
-.api-box .ttl{font-weight:800;text-transform:uppercase;color:var(--muted);margin-bottom:6px;letter-spacing:.7px;}
-.api-row{display:flex;justify-content:space-between;align-items:center;padding:5px 0;border-bottom:1px dashed var(--line);gap:6px;}
-.api-row:last-child{border-bottom:none;}
-.api-row a{color:var(--accent);text-decoration:none;font-weight:700;word-break:break-all;}
-
-.footer{text-align:center;font-size:11px;color:var(--muted);line-height:1.7;}
-.footer .credit{color:var(--gold);font-weight:700;}
-
-.toast{
-  position:fixed;bottom:20px;left:50%;transform:translateX(-50%) translateY(70px);
-  padding:10px 16px;border-radius:12px;
-  background:var(--surface-2);border:1px solid var(--accent);
-  color:var(--text);font-size:12px;font-weight:700;
-  opacity:0;transition:.25s;z-index:999;pointer-events:none;max-width:92%;
-}
-.toast.show{opacity:1;transform:translateX(-50%) translateY(0);}
-
-.modal-overlay{position:fixed;inset:0;background:rgba(0,0,0,.75);z-index:10001;display:none;justify-content:center;align-items:center;padding:14px;}
-.modal-overlay.active{display:flex;}
-.modal-box{width:100%;max-width:460px;background:var(--surface);border:1px solid var(--line);border-radius:18px;padding:16px;max-height:82vh;display:flex;flex-direction:column;}
-.modal-header{display:flex;justify-content:space-between;align-items:center;font-weight:800;font-size:13px;margin-bottom:12px;padding-bottom:8px;border-bottom:1px solid var(--line);}
-.close-btn{cursor:pointer;font-size:18px;font-weight:800;color:var(--muted);}
-.detail-item{padding:8px 4px;border-bottom:1px dashed var(--line);display:flex;justify-content:space-between;align-items:center;font-size:12px;}
-.detail-item:last-child{border-bottom:none;}
-.d-pred{padding:2px 8px;border-radius:8px;font-size:11px;font-weight:800;}
-.d-pred.t{background:var(--tai-bg);color:var(--tai);border:1px solid var(--tai-bd);}
-.d-pred.x{background:var(--xiu-bg);color:var(--xiu);border:1px solid var(--xiu-bd);}
+*{box-sizing:border-box;margin:0;padding:0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;}
+body{background:#0f1115;color:#f3f4f6;padding:18px 14px 44px;display:flex;justify-content:center;}
+.wrap{width:100%;max-width:560px;}
+.top{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:14px;flex-wrap:wrap;}
+.badge{background:#dc2626;color:#fff;padding:4px 10px;border-radius:6px;font-size:11px;font-weight:700;letter-spacing:.6px;}
+.sub{font-size:12px;color:#9ca3af;}
+.tabs{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:14px;}
+.tab{background:#181b22;border:1px solid #2a2f3a;color:#d1d5db;padding:10px;border-radius:8px;font-weight:700;font-size:13px;cursor:pointer;}
+.tab.active{background:#dc2626;border-color:#ef4444;color:#fff;}
+.card{background:#161920;border:1px solid #262b36;border-radius:12px;padding:16px;margin-bottom:14px;}
+.pred-box{text-align:center;padding:10px 6px;border-bottom:1px solid #242934;margin-bottom:14px;}
+.pred-label{font-size:11px;color:#9ca3af;text-transform:uppercase;letter-spacing:1px;}
+.pred-val{font-size:44px;font-weight:900;margin:6px 0;line-height:1.1;}
+.pred-val.tai{color:#f87171;}
+.pred-val.xiu{color:#60a5fa;}
+.conf{font-size:13px;color:#fbbf24;font-weight:700;}
+.grid{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-bottom:14px;}
+.cell{background:#101319;border:1px solid #222732;border-radius:8px;padding:10px;}
+.cell .k{font-size:10px;color:#9ca3af;text-transform:uppercase;}
+.cell .v{font-size:14px;font-weight:700;margin-top:3px;}
+.cau{display:flex;flex-wrap:wrap;gap:4px;margin-top:8px;}
+.c-pill{width:24px;height:24px;border-radius:5px;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:800;}
+.c-pill.t{background:rgba(248,113,113,.18);color:#f87171;border:1px solid rgba(248,113,113,.4);}
+.c-pill.x{background:rgba(96,165,250,.18);color:#60a5fa;border:1px solid rgba(96,165,250,.4);}
+.routes{font-size:12px;line-height:1.7;color:#d1d5db;}
+code{background:#101319;padding:2px 6px;border-radius:4px;color:#fca5a5;}
+.btn{background:#232834;color:#fff;border:1px solid #374151;padding:8px 12px;border-radius:8px;font-size:12px;font-weight:700;cursor:pointer;}
+.btn:hover{background:#2d3444;}
 </style>
 </head>
 <body>
-<main class="app">
-  <header class="topbar">
-    <div class="brand">
-      <div class="brand-badge">⚡</div>
-      <div>
-        <div class="brand-title">LC79 AI Studio</div>
-        <div class="brand-sub" id="updatedAt">Đang đồng bộ...</div>
-      </div>
+<div class="wrap">
+  <div class="top">
+    <div>
+      <span class="badge">LC79 • 12-ALGO FAST-DECAY</span>
+      <span class="sub" id="statusTxt">Đang đồng bộ...</span>
     </div>
-    <div class="actions">
-      <button class="tool-btn" id="soundBtn" onclick="toggleSound()" title="Âm thanh">🔊</button>
-      <button class="tool-btn" id="notifBtn" onclick="toggleNotif()" title="Thông báo">🔔</button>
-      <button class="tool-btn" id="themeBtn" onclick="toggleTheme()" title="Giao diện">🌓</button>
-    </div>
-  </header>
-
-  <nav class="seg-wrap">
-    <button class="seg-btn active" data-bang="hu" onclick="switchTab('hu')">🎰 Hũ LC79</button>
-    <button class="seg-btn" data-bang="md5" onclick="switchTab('md5')">💎 MD5 LC79</button>
-  </nav>
-
-  <div id="errorBox"></div>
-
-  <section class="hero">
-    <div class="hero-head">
-      <span>Phiên dự đoán <strong class="mono" id="predSession">#--</strong></span>
-      <span class="live-pill"><span class="live-dot"></span>Auto 2s</span>
-    </div>
-
-    <div class="pred-main" id="predBox">
-      <div class="pred-word mono" id="predWord">CHỜ</div>
-      <div class="pred-meta">
-        <div class="conf-num mono" id="confVal">0%</div>
-        <div class="conf-caption">Độ tin cậy</div>
-      </div>
-    </div>
-
-    <div class="meter"><div class="meter-bar" id="confBar"></div></div>
-
-    <div class="metrics">
-      <div class="tile">
-        <div class="tile-k">Phiên trước</div>
-        <div class="tile-v mono" id="prevSession">#--</div>
-      </div>
-      <div class="tile">
-        <div class="tile-k">Kết quả</div>
-        <div class="tile-v mono" id="prevResult">--</div>
-      </div>
-      <div class="tile">
-        <div class="tile-k">Xúc xắc / Tổng</div>
-        <div class="tile-v mono" id="diceSum">--</div>
-      </div>
-      <div class="tile">
-        <div class="tile-k">Ván trước</div>
-        <div class="tile-v mono" id="prevCheck">--</div>
-      </div>
-      <div class="tile">
-        <div class="tile-k">Bàn đang chọn</div>
-        <div class="tile-v" id="tableLabel">--</div>
-      </div>
-      <div class="tile">
-        <div class="tile-k">Bộ nhớ cầu</div>
-        <div class="tile-v mono" id="cachedCount">0</div>
-      </div>
-    </div>
-  </section>
-
-  <section class="panel">
-    <div class="panel-top">
-      <span class="panel-title">Chuỗi cầu gần nhất</span>
-      <span class="mono" style="font-size:11px;color:var(--muted)" id="cauCount">0 phiên</span>
-    </div>
-    <div class="chips" id="cauList"></div>
-  </section>
-
-  <section class="panel">
-    <div class="panel-top">
-      <span class="panel-title">Hiệu suất 12 thuật toán</span>
-      <span class="mono" style="font-size:11px;color:var(--muted)" id="stTotal">0 lượt</span>
-    </div>
-    <div class="stat-grid">
-      <div class="stat-box">
-        <div class="stat-val w mono" id="stWin">0</div>
-        <div class="stat-lbl">Đúng</div>
-      </div>
-      <div class="stat-box">
-        <div class="stat-val l mono" id="stLoss">0</div>
-        <div class="stat-lbl">Sai</div>
-      </div>
-      <div class="stat-box">
-        <div class="stat-val r mono" id="stRate">0%</div>
-        <div class="stat-lbl">Tỉ lệ</div>
-      </div>
-    </div>
-    <div class="recent-row">
-      <span class="streak-tag mono" id="stStreak" style="display:none"></span>
-      <div class="dots" id="stRecent"></div>
-    </div>
-  </section>
-
-  <div class="btn-row">
-    <button class="copy-cta" onclick="copyResult()">Sao chép nhận định</button>
-    <button class="copy-cta" onclick="openDetail()">Chi tiết 12 thuật toán</button>
+    <button class="btn" onclick="loadAll(true)">↻ Làm mới</button>
   </div>
 
-  <div class="api-box">
-    <div class="ttl">Endpoints JSON API (LC79)</div>
-    <div class="api-row"><span>Dự đoán:</span><a id="lnkPred" href="/api/lc79/hu" target="_blank">/api/lc79/hu</a></div>
-    <div class="api-row"><span>Thống kê:</span><a id="lnkTk" href="/api/lc79/hu/thongke" target="_blank">/api/lc79/hu/thongke</a></div>
-    <div class="api-row"><span>Lịch sử:</span><a id="lnkHis" href="/api/lc79/hu/history" target="_blank">/api/lc79/hu/history</a></div>
+  <div class="tabs">
+    <button class="tab active" id="tab-hu" onclick="setChannel('hu')">🎲 HŨ (LC79)</button>
+    <button class="tab" id="tab-md5" onclick="setChannel('md5')">🔐 MD5 (LC79)</button>
   </div>
 
-  <footer class="footer">
-    <div>12-Algo Fast-Decay Precision • v4.0</div>
-    <div class="credit" id="credit"></div>
-  </footer>
-</main>
-
-<div class="modal-overlay" id="detail-modal" onclick="if(event.target===this)closeModals()">
-  <div class="modal-box">
-    <div class="modal-header">
-      <span>12 Thuật Toán Bỏ Phiếu</span>
-      <span class="close-btn" onclick="closeModals()">✕</span>
+  <div class="card">
+    <div class="pred-box">
+      <div class="pred-label">Dự đoán phiên tiếp theo (<span id="nextPhien">--</span>)</div>
+      <div class="pred-val" id="predSide">--</div>
+      <div class="conf">Độ tin cậy: <span id="predConf">0%</span></div>
     </div>
-    <div style="overflow-y:auto;flex:1;" id="detailContent"></div>
+
+    <div class="grid">
+      <div class="cell"><div class="k">Phiên gần nhất</div><div class="v" id="lastPhien">--</div></div>
+      <div class="cell"><div class="k">Kết quả</div><div class="v" id="lastRes">--</div></div>
+      <div class="cell"><div class="k">Xúc xắc / Tổng</div><div class="v" id="diceSum">--</div></div>
+      <div class="cell"><div class="k">Thống kê (Đúng/Sai)</div><div class="v" id="statSummary">--</div></div>
+    </div>
+
+    <div>
+      <div class="k" style="font-size:11px;color:#9ca3af;">Cầu gần đây</div>
+      <div class="cau" id="cauBox"></div>
+    </div>
+  </div>
+
+  <div class="card routes">
+    <div style="font-weight:700;margin-bottom:6px;">GET Endpoints</div>
+    <div>• <code>GET /api/hu</code> · <code>GET /api/hu/history</code> · <code>GET /api/hu/thongke</code></div>
+    <div>• <code>GET /api/md5</code> · <code>GET /api/md5/history</code> · <code>GET /api/md5/thongke</code></div>
   </div>
 </div>
 
-<div id="toast" class="toast"></div>
-
 <script>
-let currentBang = 'hu';
-let lastPhiens = { hu: null, md5: null };
-let lastAlgos = [];
-let soundOn = localStorage.getItem('lc79_sound') !== 'false';
-let theme = localStorage.getItem('lc79_theme') || 'dark';
-let audioCtx;
+let channel = 'hu';
 
-function playSound(type) {
-  if (!soundOn) return;
+function setChannel(ch) {
+  channel = ch;
+  document.getElementById('tab-hu').classList.toggle('active', ch === 'hu');
+  document.getElementById('tab-md5').classList.toggle('active', ch === 'md5');
+  loadAll(false);
+}
+
+async function loadAll(force) {
+  const q = force ? '?force=1' : '';
+  const base = channel === 'hu' ? '/api/hu' : '/api/md5';
   try {
-    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-    if (audioCtx.state === 'suspended') audioCtx.resume();
-    const osc = audioCtx.createOscillator();
-    const gain = audioCtx.createGain();
-    osc.connect(gain);
-    gain.connect(audioCtx.destination);
-    if (type === 'new') {
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(880, audioCtx.currentTime);
-      osc.frequency.exponentialRampToValueAtTime(1200, audioCtx.currentTime + 0.1);
-      gain.gain.setValueAtTime(0.08, audioCtx.currentTime);
-      gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.1);
-      osc.start();
-      osc.stop(audioCtx.currentTime + 0.1);
-    } else if (type === 'win') {
-      osc.type = 'triangle';
-      osc.frequency.setValueAtTime(600, audioCtx.currentTime);
-      osc.frequency.setValueAtTime(900, audioCtx.currentTime + 0.15);
-      gain.gain.setValueAtTime(0.08, audioCtx.currentTime);
-      gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.25);
-      osc.start();
-      osc.stop(audioCtx.currentTime + 0.25);
+    const [pRes, sRes] = await Promise.all([
+      fetch(`${base}${q}`),
+      fetch(`${base}/thongke${q}`)
+    ]);
+    const p = await pRes.json();
+    const s = await sRes.json();
+    if (!pRes.ok || p.success === false) {
+      document.getElementById('statusTxt').textContent = p.error || 'Lỗi lấy dữ liệu LC79';
+      return;
     }
-  } catch (e) {}
-}
+    document.getElementById('statusTxt').textContent = 'LC79 Online • Render Ready';
+    document.getElementById('nextPhien').textContent = p['phien du doan'] ?? '--';
 
-function syncControls() {
-  document.documentElement.setAttribute('data-theme', theme);
-  const sBtn = document.getElementById('soundBtn');
-  sBtn.textContent = soundOn ? '🔊' : '🔇';
-  sBtn.classList.toggle('active', soundOn);
-}
-syncControls();
+    const elSide = document.getElementById('predSide');
+    const isTai = p.du_doan === 'TAI';
+    elSide.textContent = isTai ? 'TÀI' : 'XỈU';
+    elSide.className = 'pred-val ' + (isTai ? 'tai' : 'xiu');
 
-function toggleSound() {
-  soundOn = !soundOn;
-  localStorage.setItem('lc79_sound', soundOn);
-  syncControls();
-  if (soundOn) playSound('new');
-}
+    document.getElementById('predConf').textContent = (p.ti_le ?? 0) + '%';
+    document.getElementById('lastPhien').textContent = '#' + (p.phien ?? '--');
+    document.getElementById('lastRes').textContent = p.ket_qua ?? '--';
+    document.getElementById('diceSum').textContent = `${p.chi_tiet || '--'} (Tổng ${p.tong ?? '--'})`;
 
-function toggleTheme() {
-  theme = theme === 'dark' ? 'light' : 'dark';
-  localStorage.setItem('lc79_theme', theme);
-  syncControls();
-}
+    if (s && typeof s.dung === 'number') {
+      document.getElementById('statSummary').textContent = `${s.dung}/${s.sai} (${s.ty_le_dung ?? 0}%)`;
+    } else {
+      document.getElementById('statSummary').textContent = '--';
+    }
 
-function toggleNotif() {
-  if (!('Notification' in window)) {
-    showToast('Trình duyệt không hỗ trợ thông báo');
-    return;
-  }
-  if (Notification.permission === 'granted') {
-    document.getElementById('notifBtn').classList.add('active');
-    showToast('Thông báo đã sẵn sàng');
-  } else if (Notification.permission !== 'denied') {
-    Notification.requestPermission().then(p => {
-      if (p === 'granted') {
-        document.getElementById('notifBtn').classList.add('active');
-        showToast('Đã bật thông báo');
-      }
-    });
-  } else {
-    showToast('Thông báo đang bị chặn trên trình duyệt');
-  }
-}
-
-if ('Notification' in window && Notification.permission === 'granted') {
-  document.getElementById('notifBtn').classList.add('active');
-}
-
-function showToast(msg) {
-  const el = document.getElementById('toast');
-  el.textContent = msg;
-  el.classList.add('show');
-  setTimeout(() => el.classList.remove('show'), 2300);
-}
-
-function closeModals() {
-  document.querySelectorAll('.modal-overlay').forEach(m => m.classList.remove('active'));
-}
-
-function baseUrl(bang) {
-  return bang === 'md5' ? '/api/lc79/md5' : '/api/lc79/hu';
-}
-
-function switchTab(bang) {
-  if (bang === currentBang) return;
-  currentBang = bang;
-  document.querySelectorAll('.seg-btn').forEach(b => b.classList.toggle('active', b.dataset.bang === bang));
-  document.getElementById('predWord').textContent = 'ĐỢI';
-  document.getElementById('predBox').className = 'pred-main';
-
-  const base = baseUrl(bang);
-  document.getElementById('lnkPred').href = base;
-  document.getElementById('lnkPred').textContent = base;
-  document.getElementById('lnkTk').href = base + '/thongke';
-  document.getElementById('lnkTk').textContent = base + '/thongke';
-  document.getElementById('lnkHis').href = base + '/history';
-  document.getElementById('lnkHis').textContent = base + '/history';
-
-  fetchData();
-}
-
-function copyResult() {
-  const word = document.getElementById('predWord').textContent;
-  const phien = document.getElementById('predSession').textContent;
-  const conf = document.getElementById('confVal').textContent;
-  if (word === 'CHỜ' || word === 'ĐỢI') return;
-  const text = `LC79 ${currentBang.toUpperCase()} | ${phien} | ${word} (${conf})`;
-  navigator.clipboard.writeText(text).then(() => showToast('Đã sao chép: ' + text));
-}
-
-function openDetail() {
-  document.getElementById('detail-modal').classList.add('active');
-  renderDetail();
-}
-
-function renderDetail() {
-  const el = document.getElementById('detailContent');
-  if (!lastAlgos || !lastAlgos.length) {
-    el.innerHTML = '<div style="padding:14px;text-align:center;font-weight:700;">Chưa có dữ liệu chi tiết</div>';
-    return;
-  }
-  el.innerHTML = lastAlgos.map((d, i) => {
-    const cls = d.vote === 'TÀI' ? 't' : (d.vote === 'XỈU' ? 'x' : '');
-    return `
-      <div class="detail-item">
-        <div>
-          <div style="font-weight:700;">${i + 1}. ${d.name}</div>
-          <div style="font-size:10px;color:var(--muted);">Trọng số: ${d.weight}%</div>
-        </div>
-        <span class="d-pred mono ${cls}">${d.vote}</span>
-      </div>`;
-  }).join('');
-}
-
-async function fetchData() {
-  const base = baseUrl(currentBang);
-  try {
-    const res = await fetch(base + '?format=v4&detail=1');
-    const data = await res.json();
-    render(data);
+    const cau = (p.cau || '').split('').map(c =>
+      `<span class="c-pill ${c === 'T' ? 't' : 'x'}">${c}</span>`
+    ).join('');
+    document.getElementById('cauBox').innerHTML = cau;
   } catch (e) {
-    document.getElementById('errorBox').innerHTML = '<div class="alert">Mất kết nối tới máy chủ</div>';
+    document.getElementById('statusTxt').textContent = 'Mất kết nối API LC79';
   }
 }
 
-function render(d) {
-  document.getElementById('errorBox').innerHTML = d.error ? `<div class="alert">${d.error}</div>` : '';
-  document.getElementById('credit').textContent = d.credit || '';
-  document.getElementById('tableLabel').textContent = (d.table && d.table.name) || currentBang.toUpperCase();
-
-  if (!d.ok || !d.prediction || !d.last_round) {
-    document.getElementById('predWord').textContent = 'CHỜ';
-    document.getElementById('predBox').className = 'pred-main';
-    return;
-  }
-
-  const pred = d.prediction;
-  const last = d.last_round;
-  const cau = d.streak_history || { pattern: '', items: [], count: 0, cached_sessions: 0 };
-  const stats = d.stats || { win: 0, loss: 0, total: 0, rate: 0, recent: [] };
-  lastAlgos = pred.algos || [];
-
-  if (lastPhiens[currentBang] !== null && lastPhiens[currentBang] !== pred.session) {
-    playSound('new');
-    if (pred.previous_result === 'ĐÚNG') {
-      playSound('win');
-      showToast('Ván trước dự đoán ĐÚNG');
-    }
-    if ('Notification' in window && Notification.permission === 'granted' && document.hidden) {
-      new Notification('LC79 AI Studio • Phiên #' + pred.session, {
-        body: `Nhận định: ${pred.label} • Độ tin cậy ${pred.confidence}%`
-      });
-    }
-  }
-  lastPhiens[currentBang] = pred.session;
-
-  const isTai = pred.side === 'TAI';
-  const box = document.getElementById('predBox');
-  box.className = 'pred-main ' + (isTai ? 'tai' : 'xiu');
-  document.getElementById('predWord').textContent = isTai ? 'TÀI' : 'XỈU';
-  document.getElementById('confVal').textContent = pred.confidence + '%';
-  document.getElementById('confBar').style.width = pred.confidence + '%';
-
-  document.getElementById('predSession').textContent = '#' + pred.session;
-  document.getElementById('prevSession').textContent = '#' + last.session;
-
-  const resEl = document.getElementById('prevResult');
-  resEl.textContent = last.label;
-  resEl.className = 'tile-v mono ' + (last.result === 'TAI' ? 'tai' : 'xiu');
-
-  const diceTxt = last.dice_text && last.dice_text !== 'N/A' ? `${last.dice_text} (${last.total})` : `${last.total}`;
-  document.getElementById('diceSum').textContent = diceTxt;
-
-  const chkEl = document.getElementById('prevCheck');
-  chkEl.textContent = pred.previous_result;
-  chkEl.className = 'tile-v mono ' + (pred.previous_result === 'ĐÚNG' ? 'ok' : (pred.previous_result === 'SAI' ? 'bad' : ''));
-
-  document.getElementById('cachedCount').textContent = cau.cached_sessions + ' phiên';
-  document.getElementById('updatedAt').textContent = d.updated_at || '--';
-  document.getElementById('cauCount').textContent = (cau.items.length || 0) + ' phiên';
-
-  document.getElementById('cauList').innerHTML = (cau.items || []).map(c =>
-    `<span class="chip mono ${c === 'T' ? 't' : 'x'}">${c}</span>`
-  ).join('');
-
-  document.getElementById('stTotal').textContent = stats.total + ' lượt';
-  document.getElementById('stWin').textContent = stats.win;
-  document.getElementById('stLoss').textContent = stats.loss;
-  document.getElementById('stRate').textContent = stats.rate + '%';
-
-  const stStreak = document.getElementById('stStreak');
-  if (stats.streak_type && stats.streak_len > 0) {
-    stStreak.style.display = 'inline-flex';
-    stStreak.textContent = stats.streak_type === 'win'
-      ? `Chuỗi thắng: ${stats.streak_len}`
-      : `Chuỗi thua: ${stats.streak_len}`;
-  } else {
-    stStreak.style.display = 'none';
-  }
-
-  document.getElementById('stRecent').innerHTML = (stats.recent || []).map(ok =>
-    `<span class="dot-cell mono ${ok ? 'ok' : 'bad'}">${ok ? '✓' : '✕'}</span>`
-  ).join('');
-
-  if (document.getElementById('detail-modal').classList.contains('active')) renderDetail();
-}
-
-if ('serviceWorker' in navigator) {
-  window.addEventListener('load', () => navigator.serviceWorker.register('/sw.js').catch(() => {}));
-}
-
-fetchData();
-setInterval(fetchData, 2000);
+loadAll(false);
+setInterval(() => loadAll(false), 3000);
 </script>
 </body>
 </html>
 """
 
 
-# ═══════════════════════════════════════════════════════
-# ROUTES: HTML TRANG CHỦ + GET JSON API (LC79)
-# ═══════════════════════════════════════════════════════
 @app.route("/", methods=["GET"])
 def index():
-    return render_template_string(HTML_TEMPLATE)
+    _ensure_worker()
+    if request.args.get("format") == "json":
+        return _json_resp({
+            "status": "online",
+            "game": "LC79",
+            "algorithm": "12-Algo Fast-Decay Precision",
+            "routes": {
+                "hu": ["/api/hu", "/api/hu/history", "/api/hu/thongke"],
+                "md5": ["/api/md5", "/api/md5/history", "/api/md5/thongke"],
+            },
+        })
+    return Response(HTML_TEMPLATE, status=200, mimetype="text/html; charset=utf-8")
 
 
-def _predict_response(channel: str):
-    rows = _fetch(channel, force=(request.args.get("force") == "1"))
-    include_algos = (request.args.get("detail") == "1")
-    if request.args.get("format") == "v4":
-        status = 200 if rows else 502
-        return _json_resp(_build_v4_payload(channel, rows, include_algos=include_algos), status=status)
+@app.route("/api/hu", methods=["GET"])
+def get_hu():
+    _ensure_worker()
+    rows = _fetch("hu", force=(request.args.get("force") == "1"))
     if not rows:
-        return _json_resp({"success": False, "error": f"Không lấy được dữ liệu LC79 {channel.upper()}"}, status=502)
-    return _json_resp(_build_predict(rows, include_algos=include_algos))
+        return _json_resp({"success": False, "error": "Không lấy được dữ liệu Hũ LC79"}, status=502)
+    return _json_resp(_build_predict(rows))
 
 
-def _thongke_response(channel: str):
-    rows = _fetch(channel, force=(request.args.get("force") == "1"))
+@app.route("/api/hu/history", methods=["GET"])
+def get_hu_history():
+    _ensure_worker()
+    rows = _fetch("hu", force=(request.args.get("force") == "1"))
     if not rows:
-        return _json_resp({"success": False, "error": f"Không lấy được dữ liệu LC79 {channel.upper()}"}, status=502)
+        return _json_resp({"success": False, "error": "Không lấy được dữ liệu Hũ LC79"}, status=502)
+    return _json_resp(_build_history(rows, request.args.get("limit")))
+
+
+@app.route("/api/hu/thongke", methods=["GET"])
+def get_hu_thongke():
+    _ensure_worker()
+    rows = _fetch("hu", force=(request.args.get("force") == "1"))
+    if not rows:
+        return _json_resp({"success": False, "error": "Không lấy được dữ liệu Hũ LC79"}, status=502)
     pred_now = _build_predict(rows)
     return _json_resp(_build_thongke(rows, pred_now))
 
 
-def _history_response(channel: str):
-    rows = _fetch(channel, force=(request.args.get("force") == "1"))
+@app.route("/api/md5", methods=["GET"])
+def get_md5():
+    _ensure_worker()
+    rows = _fetch("md5", force=(request.args.get("force") == "1"))
     if not rows:
-        return _json_resp({"success": False, "error": f"Không lấy được dữ liệu LC79 {channel.upper()}"}, status=502)
+        return _json_resp({"success": False, "error": "Không lấy được dữ liệu MD5 LC79"}, status=502)
+    return _json_resp(_build_predict(rows))
+
+
+@app.route("/api/md5/history", methods=["GET"])
+def get_md5_history():
+    _ensure_worker()
+    rows = _fetch("md5", force=(request.args.get("force") == "1"))
+    if not rows:
+        return _json_resp({"success": False, "error": "Không lấy được dữ liệu MD5 LC79"}, status=502)
     return _json_resp(_build_history(rows, request.args.get("limit")))
 
 
-@app.route("/api/lc79/hu", methods=["GET"])
-@app.route("/api/hu", methods=["GET"])
-def get_lc79_hu():
-    return _predict_response("hu")
-
-
-@app.route("/api/lc79/hu/thongke", methods=["GET"])
-@app.route("/api/hu/thongke", methods=["GET"])
-def get_lc79_hu_thongke():
-    return _thongke_response("hu")
-
-
-@app.route("/api/lc79/hu/history", methods=["GET"])
-@app.route("/api/hu/history", methods=["GET"])
-def get_lc79_hu_history():
-    return _history_response("hu")
-
-
-@app.route("/api/lc79/md5", methods=["GET"])
-@app.route("/api/md5", methods=["GET"])
-def get_lc79_md5():
-    return _predict_response("md5")
-
-
-@app.route("/api/lc79/md5/thongke", methods=["GET"])
 @app.route("/api/md5/thongke", methods=["GET"])
-def get_lc79_md5_thongke():
-    return _thongke_response("md5")
-
-
-@app.route("/api/lc79/md5/history", methods=["GET"])
-@app.route("/api/md5/history", methods=["GET"])
-def get_lc79_md5_history():
-    return _history_response("md5")
+def get_md5_thongke():
+    _ensure_worker()
+    rows = _fetch("md5", force=(request.args.get("force") == "1"))
+    if not rows:
+        return _json_resp({"success": False, "error": "Không lấy được dữ liệu MD5 LC79"}, status=502)
+    pred_now = _build_predict(rows)
+    return _json_resp(_build_thongke(rows, pred_now))
 
 
 if __name__ == "__main__":
+    _ensure_worker()
     port = int(os.environ.get("PORT", 5000))
     app.run(host="0.0.0.0", port=port, debug=False, threaded=True)
