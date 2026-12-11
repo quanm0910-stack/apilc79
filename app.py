@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-LC79 Hũ + MD5 API & Giao diện Neo Brutalism
+LC79 Hũ + MD5 API & Giao diện Studio v4.0
 Thuật toán: 12-Algo Fast-Decay Precision
 """
 
@@ -9,6 +9,8 @@ import logging
 import os
 import re
 import time
+import threading
+from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -18,12 +20,18 @@ from flask import Flask, Response, render_template_string, request
 # ═══════════════════════════════════════════════════════
 # CẤU HÌNH UPSTREAM & SERVER (LC79)
 # ═══════════════════════════════════════════════════════
-LC79_HU_UPSTREAM = os.environ.get("LC79_HU_UPSTREAM", "").strip()
-LC79_MD5_UPSTREAM = os.environ.get("LC79_MD5_UPSTREAM", "").strip()
+LC79_HU_UPSTREAM = os.environ.get(
+    "LC79_HU_UPSTREAM",
+    "https://wtx.tele68.com/v1/tx/sessions",
+).strip()
+LC79_MD5_UPSTREAM = os.environ.get(
+    "LC79_MD5_UPSTREAM",
+    "https://wtxmd52.tele68.com/v1/txmd5/lite-sessions",
+).strip()
 CREDIT = os.environ.get("API_CREDIT", "@Joyboy36vn")
 TARGET_SESSIONS = max(20, min(int(os.environ.get("TX_TARGET_SESSIONS", "1000")), 3000))
-CACHE_TTL = float(os.environ.get("TX_CACHE_TTL", "2.5"))
-HTTP_TIMEOUT = float(os.environ.get("TX_HTTP_TIMEOUT", "20"))
+CACHE_TTL = float(os.environ.get("TX_CACHE_TTL", "1.5"))
+HTTP_TIMEOUT = float(os.environ.get("TX_HTTP_TIMEOUT", "15"))
 HTTP_RETRIES = int(os.environ.get("TX_HTTP_RETRIES", "2"))
 REVERSE_MODE = os.environ.get("REVERSE_MODE", "0").strip() in ("1", "true", "True")
 
@@ -67,10 +75,10 @@ def manifest():
         "short_name": "LC79 AI",
         "start_url": "/",
         "display": "standalone",
-        "background_color": "#F0F0F0",
-        "theme_color": "#F0F0F0",
+        "background_color": "#07090f",
+        "theme_color": "#07090f",
         "icons": [{
-            "src": "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎲</text></svg>",
+            "src": "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>⚡</text></svg>",
             "sizes": "192x192",
             "type": "image/svg+xml",
         }],
@@ -292,13 +300,16 @@ def predict_fast_decay(
 # PARSE, MERGE LỊCH SỬ TÍCH LŨY & FETCH UPSTREAM
 # ═══════════════════════════════════════════════════════
 _cache: Dict[str, Dict[str, Any]] = {
-    "hu": {"rows": [], "by_id": {}, "ts": 0.0},
-    "md5": {"rows": [], "by_id": {}, "ts": 0.0},
+    "hu": {"rows": [], "by_id": {}, "ts": 0.0, "error": None},
+    "md5": {"rows": [], "by_id": {}, "ts": 0.0, "error": None},
 }
+_cache_lock = threading.RLock()
 
 BROWSER_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36 Chrome/124.0.0.0 Mobile Safari/537.36",
+    "User-Agent": "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
     "Accept": "application/json, text/plain, */*",
+    "Referer": "https://tele68.com/",
+    "Origin": "https://tele68.com",
 }
 
 
@@ -314,7 +325,18 @@ def _norm_tx(v: Any) -> Optional[str]:
             return "X"
         return None
     s = str(v).strip().upper()
-    s = s.replace("À", "A").replace("Ỉ", "I").replace("Ị", "I").replace("Ì", "I")
+    s = (
+        s.replace("À", "A")
+        .replace("Á", "A")
+        .replace("Ả", "A")
+        .replace("Ã", "A")
+        .replace("Ạ", "A")
+        .replace("Ỉ", "I")
+        .replace("Ị", "I")
+        .replace("Ì", "I")
+        .replace("Í", "I")
+        .replace("Ĩ", "I")
+    )
     if s in ("T", "TAI", "BIG", "1", "TRUE"):
         return "T"
     if s in ("X", "XIU", "SMALL", "0", "FALSE"):
@@ -375,7 +397,7 @@ def _extract_rows(payload: Any) -> List[Dict[str, Any]]:
                     pass
         if len(dices) < 3:
             vals = []
-            for pfx in ("xuc_xac", "xucxac", "dice", "xx"):
+            for pfx in ("xuc_xac", "xucxac", "dice", "dices", "xx"):
                 tmp = []
                 for n in (1, 2, 3):
                     v = _pick(it, (f"{pfx}{n}", f"{pfx}_{n}"))
@@ -447,22 +469,28 @@ def _extract_rows(payload: Any) -> List[Dict[str, Any]]:
 
 def _fetch(channel: str, force: bool = False) -> Optional[List[Dict[str, Any]]]:
     url = LC79_HU_UPSTREAM if channel == "hu" else LC79_MD5_UPSTREAM
-    slot = _cache[channel]
-    now = time.time()
-
-    if not force and slot["rows"] and (now - slot["ts"]) < CACHE_TTL:
-        return slot["rows"]
+    with _cache_lock:
+        slot = _cache[channel]
+        now = time.time()
+        if not force and slot["rows"] and (now - slot["ts"]) < CACHE_TTL:
+            return list(slot["rows"])
+        existing_rows = list(slot["rows"])
+        existing_by_id = dict(slot["by_id"])
 
     if not url:
-        return slot["rows"] or None
+        with _cache_lock:
+            slot["error"] = "Chưa cấu hình URL upstream"
+        return existing_rows or None
 
     for attempt in range(1, HTTP_RETRIES + 1):
         try:
-            resp = requests.get(url, headers=BROWSER_HEADERS, timeout=HTTP_TIMEOUT)
+            sep = "&" if "?" in url else "?"
+            req_url = f"{url}{sep}_t={int(time.time() * 1000)}"
+            resp = requests.get(req_url, headers=BROWSER_HEADERS, timeout=HTTP_TIMEOUT)
             resp.raise_for_status()
             fresh_rows = _extract_rows(resp.json())
             if fresh_rows:
-                by_id: Dict[str, Dict[str, Any]] = slot["by_id"]
+                by_id: Dict[str, Dict[str, Any]] = existing_by_id
                 for r in fresh_rows:
                     by_id[str(r["phien"])] = r
 
@@ -472,21 +500,29 @@ def _fetch(channel: str, force: bool = False) -> Optional[List[Dict[str, Any]]]:
 
                 if len(merged) > TARGET_SESSIONS:
                     merged = merged[-TARGET_SESSIONS:]
-                    slot["by_id"] = {str(r["phien"]): r for r in merged}
+                    by_id = {str(r["phien"]): r for r in merged}
 
-                slot["rows"] = merged
-                slot["ts"] = now
-                return merged
+                with _cache_lock:
+                    slot["by_id"] = by_id
+                    slot["rows"] = merged
+                    slot["ts"] = time.time()
+                    slot["error"] = None
+                return list(merged)
         except Exception as exc:
             log.warning("[lc79:%s] attempt %d failed: %s", channel, attempt, type(exc).__name__)
             if attempt < HTTP_RETRIES:
-                time.sleep(0.5 * attempt)
+                time.sleep(0.35 * attempt)
 
-    return slot["rows"] or None
+    with _cache_lock:
+        if existing_rows:
+            slot["error"] = "Đang dùng dữ liệu cache tạm thời"
+        else:
+            slot["error"] = f"Không lấy được dữ liệu LC79 {channel.upper()}"
+    return existing_rows or None
 
 
 # ═══════════════════════════════════════════════════════
-# BUILD JSON
+# BUILD JSON (TƯƠNG THÍCH CẢ SCHEMA MỚI & CŨ)
 # ═══════════════════════════════════════════════════════
 def _next_phien(phien_val: Any) -> Any:
     if isinstance(phien_val, int):
@@ -503,7 +539,7 @@ def _build_predict(rows: List[Dict[str, Any]], include_algos: bool = False) -> D
         pred_tx = "T" if seq.count("T") >= seq.count("X") else "X"
         ti_le = 50.0
 
-    res = {
+    res: Dict[str, Any] = {
         "phien": last["phien"],
         "ket_qua": "TÀI" if last["tx"] == "T" else "XỈU",
         "chi_tiet": last["chi_tiet"],
@@ -596,159 +632,433 @@ def _build_history(rows: List[Dict[str, Any]], limit_raw: Optional[str] = None) 
     ]
 
 
+def _build_v4_payload(channel: str, rows: Optional[List[Dict[str, Any]]], include_algos: bool = False) -> Dict[str, Any]:
+    """Schema JSON chuẩn hóa phân nhóm cho giao diện Studio mới & client v4."""
+    table_name = "BÀN HŨ LC79" if channel == "hu" else "BÀN MD5 LC79"
+    with _cache_lock:
+        err = _cache[channel].get("error")
+
+    if not rows:
+        return {
+            "ok": False,
+            "status": "waiting",
+            "table": {"code": channel, "name": table_name},
+            "message": "Đang chờ dữ liệu LC79...",
+            "error": err or f"Không lấy được dữ liệu LC79 {channel.upper()}",
+            "credit": CREDIT,
+        }
+
+    pred_raw = _build_predict(rows, include_algos=include_algos)
+    tk = _build_thongke(rows, pred_raw)
+    last = rows[-1]
+    cau_str = pred_raw.get("cau") or ""
+    cau_items = list(cau_str)
+
+    prev_status = "N/A"
+    ds = tk.get("danh_sach") or []
+    if len(ds) > 1 and ds[1].get("kết quả"):
+        prev_status = "ĐÚNG" if "✅" in ds[1]["kết quả"] else "SAI"
+
+    streak_type = None
+    streak_len = 0
+    recent_bools: List[bool] = []
+    for item in reversed(ds[1:]):
+        kq_txt = item.get("kết quả") or ""
+        if "✅" in kq_txt or "❌" in kq_txt:
+            ok = "✅" in kq_txt
+            recent_bools.append(ok)
+            if streak_type is None:
+                streak_type = "win" if ok else "loss"
+                streak_len = 1
+            elif (streak_type == "win") == ok:
+                streak_len += 1
+            else:
+                break
+
+    return {
+        "ok": True,
+        "status": "ok",
+        "table": {"code": channel, "name": table_name},
+        "prediction": {
+            "session": pred_raw["phien du doan"],
+            "side": pred_raw["du_doan"],
+            "label": "TÀI" if pred_raw["du_doan"] == "TAI" else "XỈU",
+            "confidence": pred_raw["ti_le"],
+            "previous_result": prev_status,
+            "algos": pred_raw.get("algos", []),
+        },
+        "last_round": {
+            "session": last["phien"],
+            "result": "TAI" if last["tx"] == "T" else "XIU",
+            "label": "TÀI" if last["tx"] == "T" else "XỈU",
+            "dice": last["xuc_xac"],
+            "dice_text": last["chi_tiet"] or "N/A",
+            "total": last["tong"],
+        },
+        "streak_history": {
+            "pattern": cau_str,
+            "items": cau_items,
+            "count": len(cau_items),
+            "cached_sessions": len(rows),
+        },
+        "stats": {
+            "win": tk["dung"],
+            "loss": tk["sai"],
+            "total": tk["dung"] + tk["sai"],
+            "rate": tk["ty_le_dung"],
+            "streak_type": streak_type,
+            "streak_len": streak_len,
+            "recent": recent_bools[-10:],
+        },
+        "updated_at": datetime.now().strftime("%H:%M:%S • %d/%m/%Y"),
+        "credit": CREDIT,
+        "error": err,
+    }
+
+
 # ═══════════════════════════════════════════════════════
-# GIAO DIỆN HTML NEO BRUTALISM
+# GIAO DIỆN HTML MỚI (CYBER STUDIO v4.0 + MODAL 12 ALGO)
 # ═══════════════════════════════════════════════════════
 HTML_TEMPLATE = r"""<!DOCTYPE html>
-<html lang="vi">
+<html lang="vi" data-theme="dark">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<title>Tài Xỉu AI • LC79 Neo Brutalism</title>
-<meta name="theme-color" content="#F0F0F0">
+<title>LC79 AI Studio • v4.0</title>
+<meta name="theme-color" content="#07090f">
 <link rel="manifest" href="/manifest.json">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@600;700;800&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet">
 <style>
-@import url('https://fonts.googleapis.com/css2?family=Space+Mono:wght@700&display=swap');
-*{box-sizing:border-box;margin:0;padding:0;font-family:'Space Mono','Courier New',monospace;user-select:none;-webkit-user-select:none;}
-html,body{width:100%;min-height:100%;overflow-x:hidden;background:#F0F0F0;}
-body{padding:16px 12px 44px;display:flex;justify-content:center;}
-.wrap{width:100%;max-width:480px;}
+:root{
+  --bg:#07090f;
+  --surface:#0e121d;
+  --surface-2:#141a29;
+  --line:rgba(148,163,184,.14);
+  --text:#f1f5f9;
+  --muted:#94a3b8;
+  --tai:#fb7185;
+  --tai-bg:rgba(251,113,133,.14);
+  --tai-bd:rgba(251,113,133,.38);
+  --xiu:#38bdf8;
+  --xiu-bg:rgba(56,189,248,.14);
+  --xiu-bd:rgba(56,189,248,.38);
+  --accent:#818cf8;
+  --ok:#34d399;
+  --bad:#f87171;
+  --gold:#fbbf24;
+}
+[data-theme="light"]{
+  --bg:#f4f6fb;
+  --surface:#ffffff;
+  --surface-2:#eef2f8;
+  --line:rgba(15,23,42,.12);
+  --text:#0f172a;
+  --muted:#475569;
+  --tai:#e11d48;
+  --tai-bg:rgba(225,29,72,.1);
+  --tai-bd:rgba(225,29,72,.3);
+  --xiu:#0284c7;
+  --xiu-bg:rgba(2,132,199,.1);
+  --xiu-bd:rgba(2,132,199,.3);
+  --accent:#4f46e5;
+  --ok:#059669;
+  --bad:#dc2626;
+  --gold:#d97706;
+}
+*{margin:0;padding:0;box-sizing:border-box;-webkit-tap-highlight-color:transparent;}
+body{
+  font-family:'Plus Jakarta Sans',system-ui,sans-serif;
+  background:var(--bg);
+  color:var(--text);
+  min-height:100vh;
+  padding:16px 14px 44px;
+  display:flex;
+  justify-content:center;
+  transition:background .25s,color .25s;
+}
+.mono{font-family:'JetBrains Mono',monospace;font-variant-numeric:tabular-nums;}
+.app{width:100%;max-width:460px;display:flex;flex-direction:column;gap:12px;}
 
-.brand{text-align:center;margin-bottom:14px;}
-.brand h1{font-size:21px;font-weight:900;letter-spacing:2px;text-transform:uppercase;background:#FFFF00;display:inline-block;padding:6px 14px;border:3px solid #000;box-shadow:4px 4px 0 #000;}
-.brand p{font-size:10px;color:#333;margin-top:8px;font-weight:700;letter-spacing:1px;text-transform:uppercase;}
+.topbar{
+  display:flex;align-items:center;justify-content:space-between;
+  padding:10px 14px;border-radius:16px;
+  background:var(--surface);border:1px solid var(--line);
+}
+.brand{display:flex;align-items:center;gap:10px;}
+.brand-badge{
+  width:34px;height:34px;border-radius:10px;
+  display:grid;place-items:center;font-size:17px;
+  background:linear-gradient(135deg,var(--accent),#06b6d4);
+  color:#fff;font-weight:800;
+}
+.brand-title{font-size:15px;font-weight:800;letter-spacing:.3px;}
+.brand-sub{font-size:11px;color:var(--muted);}
+.actions{display:flex;gap:6px;}
+.tool-btn{
+  width:34px;height:34px;border-radius:10px;
+  border:1px solid var(--line);background:var(--surface-2);
+  color:var(--text);font-size:14px;cursor:pointer;
+  display:grid;place-items:center;transition:.15s;
+}
+.tool-btn.active{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent);}
 
-.tabs{display:flex;gap:0;margin-bottom:14px;border:3px solid #000;box-shadow:4px 4px 0 #000;}
-.tab{flex:1;padding:12px 10px;text-align:center;font-size:12px;font-weight:900;letter-spacing:.5px;cursor:pointer;color:#000;background:#FFF;text-transform:uppercase;transition:.15s;}
-.tab.active{background:#00FF00;}
-.tab+.tab{border-left:3px solid #000;}
+.seg-wrap{
+  display:grid;grid-template-columns:1fr 1fr;gap:6px;
+  padding:5px;border-radius:14px;
+  background:var(--surface);border:1px solid var(--line);
+}
+.seg-btn{
+  padding:10px;border:none;border-radius:10px;
+  background:transparent;color:var(--muted);
+  font-family:inherit;font-size:12px;font-weight:800;
+  cursor:pointer;transition:.18s;
+}
+.seg-btn.active{
+  background:var(--surface-2);color:var(--text);
+  box-shadow:inset 0 0 0 1px var(--line);
+}
 
-.card{background:#FFF;border:3px solid #000;box-shadow:6px 6px 0 #000;padding:16px;margin-bottom:14px;}
-.pred-label{font-size:10px;color:#000;text-transform:uppercase;letter-spacing:2px;text-align:center;margin-bottom:12px;font-weight:900;background:#FFFF00;display:inline-block;padding:3px 10px;border:2px solid #000;margin-left:50%;transform:translateX(-50%);}
-.pred-side{text-align:center;font-size:52px;font-weight:900;line-height:1;letter-spacing:3px;padding:8px 0;transition:.25s;}
-.pred-side.tai{color:#FF2222;text-shadow:3px 3px 0 #000;}
-.pred-side.xiu{color:#0066FF;text-shadow:3px 3px 0 #000;}
-.pred-side.waiting{font-size:18px;color:#888;letter-spacing:1px;}
+.alert{
+  padding:10px 12px;border-radius:12px;
+  background:rgba(248,113,113,.12);border:1px solid rgba(248,113,113,.35);
+  color:var(--bad);font-size:12px;font-weight:700;
+}
 
-.conf-wrap{display:flex;align-items:center;justify-content:center;gap:10px;margin-top:12px;}
-.conf-chip{display:inline-flex;align-items:center;gap:8px;padding:6px 12px;background:#F0F0F0;border:2px solid #000;box-shadow:2px 2px 0 #000;}
-.conf-chip .lbl{font-size:10px;color:#000;text-transform:uppercase;letter-spacing:1px;font-weight:900;}
-.conf-chip .val{font-size:14px;font-weight:900;color:#000;}
-.conf-bar{width:90px;height:8px;background:#FFF;border:2px solid #000;overflow:hidden;}
-.conf-fill{height:100%;width:0%;background:#00FF00;transition:width .4s;}
+.hero{
+  padding:18px;border-radius:20px;
+  background:var(--surface);border:1px solid var(--line);
+  display:flex;flex-direction:column;gap:14px;
+}
+.hero-head{
+  display:flex;align-items:center;justify-content:space-between;
+  font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.8px;
+}
+.live-pill{
+  display:inline-flex;align-items:center;gap:6px;
+  padding:4px 9px;border-radius:999px;
+  background:var(--surface-2);border:1px solid var(--line);
+  color:var(--text);font-size:11px;font-weight:700;
+}
+.live-dot{width:7px;height:7px;border-radius:50%;background:var(--ok);}
 
-.grid{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:16px;}
-.info{background:#F0F0F0;border:2px solid #000;padding:8px 10px;box-shadow:2px 2px 0 #000;}
-.info .k{font-size:9px;color:#000;text-transform:uppercase;letter-spacing:1px;font-weight:900;margin-bottom:3px;}
-.info .v{font-size:14px;font-weight:900;letter-spacing:.5px;color:#000;}
-.v.tai{color:#FF2222;}
-.v.xiu{color:#0066FF;}
-.v.ok{color:#00AA00;}
-.v.bad{color:#CC0000;}
-.info .v.small{font-size:11px;}
+.pred-main{
+  display:flex;align-items:center;justify-content:space-between;gap:12px;
+  padding:14px 16px;border-radius:16px;
+  background:var(--surface-2);border:1px solid var(--line);
+}
+.pred-main.tai{background:var(--tai-bg);border-color:var(--tai-bd);}
+.pred-main.xiu{background:var(--xiu-bg);border-color:var(--xiu-bd);}
+.pred-word{font-size:38px;font-weight:800;line-height:1.05;letter-spacing:1px;}
+.pred-main.tai .pred-word{color:var(--tai);}
+.pred-main.xiu .pred-word{color:var(--xiu);}
+.pred-meta{text-align:right;}
+.conf-num{font-size:22px;font-weight:800;}
+.conf-caption{font-size:11px;color:var(--muted);}
 
-.cau-box{margin-top:16px;}
-.cau-title{font-size:10px;color:#000;text-transform:uppercase;letter-spacing:2px;font-weight:900;margin-bottom:8px;padding-left:8px;border-left:4px solid #000;}
-.cau-list{display:flex;flex-wrap:wrap;gap:4px;}
-.cau-cell{width:26px;height:26px;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:900;border:2px solid #000;}
-.cau-cell.t{background:#FF5555;color:#000;}
-.cau-cell.x{background:#55AAFF;color:#000;}
+.meter{height:7px;border-radius:999px;background:var(--surface-2);overflow:hidden;border:1px solid var(--line);}
+.meter-bar{height:100%;width:0%;background:linear-gradient(90deg,var(--xiu),var(--accent),var(--tai));transition:width .35s ease;}
 
-.stats-box{margin-top:16px;padding:10px;background:#F0F0F0;border:2px solid #000;box-shadow:2px 2px 0 #000;}
-.stats-title{font-size:10px;color:#000;text-transform:uppercase;letter-spacing:2px;font-weight:900;margin-bottom:8px;padding-left:8px;border-left:4px solid #000;}
-.stats-row{display:flex;gap:6px;margin-bottom:8px;}
-.stat-pill{flex:1;text-align:center;padding:6px;background:#FFF;border:2px solid #000;box-shadow:2px 2px 0 #000;}
-.stat-pill .num{font-size:16px;font-weight:900;}
-.stat-pill .lbl{font-size:9px;color:#000;text-transform:uppercase;letter-spacing:.5px;margin-top:2px;font-weight:900;}
-.stat-pill.win .num{color:#00AA00;}
-.stat-pill.loss .num{color:#CC0000;}
-.stat-pill.rate .num{color:#FF8800;}
-.recent-list{display:flex;gap:3px;flex-wrap:wrap;margin-top:6px;}
-.recent-cell{width:22px;height:22px;display:flex;align-items:center;justify-content:center;font-size:10px;font-weight:900;border:2px solid #000;}
-.recent-cell.ok{background:#00FF00;}
-.recent-cell.bad{background:#FF5555;}
+.metrics{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;}
+.tile{
+  padding:10px 11px;border-radius:14px;
+  background:var(--surface-2);border:1px solid var(--line);
+}
+.tile-k{font-size:10px;color:var(--muted);font-weight:700;text-transform:uppercase;letter-spacing:.5px;}
+.tile-v{margin-top:4px;font-size:14px;font-weight:800;}
+.tile-v.tai{color:var(--tai);}
+.tile-v.xiu{color:var(--xiu);}
+.tile-v.ok{color:var(--ok);}
+.tile-v.bad{color:var(--bad);}
 
-.copy-btn{display:flex;align-items:center;justify-content:center;gap:8px;width:100%;margin-top:12px;padding:11px;background:#FFFF00;border:3px solid #000;color:#000;font-weight:900;font-size:12px;cursor:pointer;box-shadow:4px 4px 0 #000;text-transform:uppercase;}
-.copy-btn:active{transform:translate(4px,4px);box-shadow:0 0 0 #000;}
+.panel{
+  padding:14px 16px;border-radius:18px;
+  background:var(--surface);border:1px solid var(--line);
+}
+.panel-top{
+  display:flex;align-items:center;justify-content:space-between;
+  margin-bottom:10px;
+}
+.panel-title{font-size:11px;font-weight:800;color:var(--muted);text-transform:uppercase;letter-spacing:.9px;}
+.chips{display:flex;flex-wrap:wrap;gap:5px;}
+.chip{
+  width:25px;height:25px;border-radius:8px;
+  display:grid;place-items:center;font-size:11px;font-weight:800;
+  border:1px solid var(--line);
+}
+.chip.t{background:var(--tai-bg);border-color:var(--tai-bd);color:var(--tai);}
+.chip.x{background:var(--xiu-bg);border-color:var(--xiu-bd);color:var(--xiu);}
 
-.api-box{margin-top:14px;padding:10px;background:#FFF;border:3px solid #000;box-shadow:4px 4px 0 #000;font-size:11px;}
-.api-box .ttl{font-weight:900;text-transform:uppercase;margin-bottom:6px;background:#00FF00;display:inline-block;padding:2px 6px;border:2px solid #000;}
-.api-row{display:flex;justify-content:space-between;align-items:center;padding:4px 0;border-bottom:1px dashed #999;gap:6px;}
+.stat-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:10px;}
+.stat-box{
+  padding:9px;border-radius:12px;text-align:center;
+  background:var(--surface-2);border:1px solid var(--line);
+}
+.stat-val{font-size:17px;font-weight:800;}
+.stat-val.w{color:var(--ok);}
+.stat-val.l{color:var(--bad);}
+.stat-val.r{color:var(--gold);}
+.stat-lbl{font-size:10px;color:var(--muted);font-weight:700;text-transform:uppercase;margin-top:2px;}
+
+.recent-row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;}
+.streak-tag{
+  padding:4px 10px;border-radius:999px;font-size:11px;font-weight:800;
+  background:var(--surface-2);border:1px solid var(--line);
+}
+.dots{display:flex;gap:4px;}
+.dot-cell{
+  width:20px;height:20px;border-radius:6px;
+  display:grid;place-items:center;font-size:10px;font-weight:800;
+}
+.dot-cell.ok{background:rgba(52,211,153,.16);color:var(--ok);border:1px solid rgba(52,211,153,.35);}
+.dot-cell.bad{background:rgba(248,113,113,.16);color:var(--bad);border:1px solid rgba(248,113,113,.35);}
+
+.btn-row{display:grid;grid-template-columns:1fr 1fr;gap:8px;}
+.copy-cta{
+  width:100%;padding:12px;border-radius:14px;
+  border:1px solid var(--line);background:var(--surface-2);
+  color:var(--text);font-family:inherit;font-size:12px;font-weight:800;
+  cursor:pointer;transition:.15s;
+}
+.copy-cta:hover{border-color:var(--accent);}
+
+.api-box{
+  padding:12px 14px;border-radius:16px;
+  background:var(--surface);border:1px solid var(--line);font-size:11px;
+}
+.api-box .ttl{font-weight:800;text-transform:uppercase;color:var(--muted);margin-bottom:6px;letter-spacing:.7px;}
+.api-row{display:flex;justify-content:space-between;align-items:center;padding:5px 0;border-bottom:1px dashed var(--line);gap:6px;}
 .api-row:last-child{border-bottom:none;}
-.api-row a{color:#0055CC;text-decoration:none;font-weight:900;word-break:break-all;}
+.api-row a{color:var(--accent);text-decoration:none;font-weight:700;word-break:break-all;}
 
-.err{background:#FF5555;border:3px solid #000;color:#000;padding:10px 14px;font-size:12px;margin-bottom:12px;font-weight:900;box-shadow:4px 4px 0 #000;text-transform:uppercase;}
-.foot{text-align:center;font-size:11px;color:#555;margin-top:14px;font-weight:700;}
-.dot{display:inline-block;width:8px;height:8px;background:#00AA00;border:2px solid #000;margin-right:6px;vertical-align:middle;}
-.credit{margin-top:8px;font-size:11px;color:#000;font-weight:900;background:#FFFF00;display:inline-block;padding:3px 10px;border:2px solid #000;box-shadow:2px 2px 0 #000;}
+.footer{text-align:center;font-size:11px;color:var(--muted);line-height:1.7;}
+.footer .credit{color:var(--gold);font-weight:700;}
 
-.toast{position:fixed;bottom:24px;left:50%;transform:translateX(-50%) translateY(80px);background:#000;color:#FFFF00;padding:12px 20px;border:3px solid #FFFF00;font-size:12px;font-weight:900;box-shadow:4px 4px 0 #FFFF00;opacity:0;transition:.3s;z-index:9999;pointer-events:none;text-transform:uppercase;max-width:90%;}
+.toast{
+  position:fixed;bottom:20px;left:50%;transform:translateX(-50%) translateY(70px);
+  padding:10px 16px;border-radius:12px;
+  background:var(--surface-2);border:1px solid var(--accent);
+  color:var(--text);font-size:12px;font-weight:700;
+  opacity:0;transition:.25s;z-index:999;pointer-events:none;max-width:92%;
+}
 .toast.show{opacity:1;transform:translateX(-50%) translateY(0);}
 
-.modal-overlay{position:fixed;inset:0;background:rgba(0,0,0,.85);z-index:10001;display:none;justify-content:center;align-items:center;padding:14px;}
+.modal-overlay{position:fixed;inset:0;background:rgba(0,0,0,.75);z-index:10001;display:none;justify-content:center;align-items:center;padding:14px;}
 .modal-overlay.active{display:flex;}
-.modal-box{width:100%;max-width:480px;background:#FFF;border:4px solid #000;padding:16px;box-shadow:8px 8px 0 #FF00FF;max-height:85vh;display:flex;flex-direction:column;}
-.modal-header{display:flex;justify-content:space-between;align-items:center;font-weight:900;font-size:14px;text-transform:uppercase;margin-bottom:12px;border-bottom:3px solid #000;padding-bottom:8px;}
-.close-btn{cursor:pointer;font-size:20px;font-weight:900;}
-.detail-item{padding:7px 4px;border-bottom:1px dashed #000;display:flex;justify-content:space-between;align-items:center;font-size:11px;font-weight:800;}
+.modal-box{width:100%;max-width:460px;background:var(--surface);border:1px solid var(--line);border-radius:18px;padding:16px;max-height:82vh;display:flex;flex-direction:column;}
+.modal-header{display:flex;justify-content:space-between;align-items:center;font-weight:800;font-size:13px;margin-bottom:12px;padding-bottom:8px;border-bottom:1px solid var(--line);}
+.close-btn{cursor:pointer;font-size:18px;font-weight:800;color:var(--muted);}
+.detail-item{padding:8px 4px;border-bottom:1px dashed var(--line);display:flex;justify-content:space-between;align-items:center;font-size:12px;}
 .detail-item:last-child{border-bottom:none;}
-.d-pred{padding:2px 6px;border:2px solid #000;font-size:10px;font-weight:900;}
-.d-pred.t{background:#FF5555;}
-.d-pred.x{background:#55AAFF;}
+.d-pred{padding:2px 8px;border-radius:8px;font-size:11px;font-weight:800;}
+.d-pred.t{background:var(--tai-bg);color:var(--tai);border:1px solid var(--tai-bd);}
+.d-pred.x{background:var(--xiu-bg);color:var(--xiu);border:1px solid var(--xiu-bd);}
 </style>
 </head>
 <body>
-<div class="wrap">
+<main class="app">
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-badge">⚡</div>
+      <div>
+        <div class="brand-title">LC79 AI Studio</div>
+        <div class="brand-sub" id="updatedAt">Đang đồng bộ...</div>
+      </div>
+    </div>
+    <div class="actions">
+      <button class="tool-btn" id="soundBtn" onclick="toggleSound()" title="Âm thanh">🔊</button>
+      <button class="tool-btn" id="notifBtn" onclick="toggleNotif()" title="Thông báo">🔔</button>
+      <button class="tool-btn" id="themeBtn" onclick="toggleTheme()" title="Giao diện">🌓</button>
+    </div>
+  </header>
 
-  <div class="brand">
-    <h1>🎲 TÀI XỈU AI • LC79</h1>
-    <p>12-Algo Fast-Decay Precision</p>
-  </div>
-
-  <div class="tabs">
-    <div class="tab active" data-bang="hu" onclick="switchTab('hu')">🎰 HŨ</div>
-    <div class="tab" data-bang="md5" onclick="switchTab('md5')">💎 MD5</div>
-  </div>
+  <nav class="seg-wrap">
+    <button class="seg-btn active" data-bang="hu" onclick="switchTab('hu')">🎰 Hũ LC79</button>
+    <button class="seg-btn" data-bang="md5" onclick="switchTab('md5')">💎 MD5 LC79</button>
+  </nav>
 
   <div id="errorBox"></div>
 
-  <div class="card">
-    <div class="pred-label">▸ Dự Đoán Phiên Tiếp ◂</div>
-    <div id="predSide" class="pred-side waiting">Đang tải...</div>
-    <div class="conf-wrap" id="confWrap" style="display:none">
-      <div class="conf-chip">
-        <span class="lbl">Tin cậy</span>
-        <div class="conf-bar"><div class="conf-fill" id="confFill"></div></div>
-        <span class="val" id="confVal">0%</span>
+  <section class="hero">
+    <div class="hero-head">
+      <span>Phiên dự đoán <strong class="mono" id="predSession">#--</strong></span>
+      <span class="live-pill"><span class="live-dot"></span>Auto 2s</span>
+    </div>
+
+    <div class="pred-main" id="predBox">
+      <div class="pred-word mono" id="predWord">CHỜ</div>
+      <div class="pred-meta">
+        <div class="conf-num mono" id="confVal">0%</div>
+        <div class="conf-caption">Độ tin cậy</div>
       </div>
     </div>
 
-    <div class="grid">
-      <div class="info"><div class="k">Phiên Dự Đoán</div><div class="v" id="phienDuDoan">--</div></div>
-      <div class="info"><div class="k">Phiên Trước</div><div class="v" id="phienTruoc">--</div></div>
-      <div class="info"><div class="k">Kết Quả Trước</div><div class="v" id="ketqua">--</div></div>
-      <div class="info"><div class="k">Xúc Xắc / Tổng</div><div class="v" id="xucxac">--</div></div>
-      <div class="info"><div class="k">Ván Trước</div><div class="v" id="vantruoc">--</div></div>
-      <div class="info"><div class="k">Cập Nhật</div><div class="v small" id="thoigian">--</div></div>
-    </div>
+    <div class="meter"><div class="meter-bar" id="confBar"></div></div>
 
-    <div class="cau-box">
-      <div class="cau-title">CẦU 20 PHIÊN GẦN NHẤT</div>
-      <div class="cau-list" id="cauList"></div>
-    </div>
-
-    <div class="stats-box">
-      <div class="stats-title">THỐNG KÊ BACKTEST (<span id="stTotal">0</span> PHIÊN)</div>
-      <div class="stats-row">
-        <div class="stat-pill win"><div class="num" id="stWin">0</div><div class="lbl">Đúng</div></div>
-        <div class="stat-pill loss"><div class="num" id="stLoss">0</div><div class="lbl">Sai</div></div>
-        <div class="stat-pill rate"><div class="num" id="stRate">0%</div><div class="lbl">Tỉ lệ</div></div>
+    <div class="metrics">
+      <div class="tile">
+        <div class="tile-k">Phiên trước</div>
+        <div class="tile-v mono" id="prevSession">#--</div>
       </div>
-      <div class="recent-list" id="stRecent"></div>
+      <div class="tile">
+        <div class="tile-k">Kết quả</div>
+        <div class="tile-v mono" id="prevResult">--</div>
+      </div>
+      <div class="tile">
+        <div class="tile-k">Xúc xắc / Tổng</div>
+        <div class="tile-v mono" id="diceSum">--</div>
+      </div>
+      <div class="tile">
+        <div class="tile-k">Ván trước</div>
+        <div class="tile-v mono" id="prevCheck">--</div>
+      </div>
+      <div class="tile">
+        <div class="tile-k">Bàn đang chọn</div>
+        <div class="tile-v" id="tableLabel">--</div>
+      </div>
+      <div class="tile">
+        <div class="tile-k">Bộ nhớ cầu</div>
+        <div class="tile-v mono" id="cachedCount">0</div>
+      </div>
     </div>
+  </section>
 
-    <button class="copy-btn" onclick="copyResult()">📋 Copy Dự Đoán</button>
-    <button class="copy-btn" onclick="openDetail()" style="background:#FF66FF;">🧠 Chi Tiết 12 Thuật Toán</button>
+  <section class="panel">
+    <div class="panel-top">
+      <span class="panel-title">Chuỗi cầu gần nhất</span>
+      <span class="mono" style="font-size:11px;color:var(--muted)" id="cauCount">0 phiên</span>
+    </div>
+    <div class="chips" id="cauList"></div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-top">
+      <span class="panel-title">Hiệu suất 12 thuật toán</span>
+      <span class="mono" style="font-size:11px;color:var(--muted)" id="stTotal">0 lượt</span>
+    </div>
+    <div class="stat-grid">
+      <div class="stat-box">
+        <div class="stat-val w mono" id="stWin">0</div>
+        <div class="stat-lbl">Đúng</div>
+      </div>
+      <div class="stat-box">
+        <div class="stat-val l mono" id="stLoss">0</div>
+        <div class="stat-lbl">Sai</div>
+      </div>
+      <div class="stat-box">
+        <div class="stat-val r mono" id="stRate">0%</div>
+        <div class="stat-lbl">Tỉ lệ</div>
+      </div>
+    </div>
+    <div class="recent-row">
+      <span class="streak-tag mono" id="stStreak" style="display:none"></span>
+      <div class="dots" id="stRecent"></div>
+    </div>
+  </section>
+
+  <div class="btn-row">
+    <button class="copy-cta" onclick="copyResult()">Sao chép nhận định</button>
+    <button class="copy-cta" onclick="openDetail()">Chi tiết 12 thuật toán</button>
   </div>
 
   <div class="api-box">
@@ -758,16 +1068,16 @@ body{padding:16px 12px 44px;display:flex;justify-content:center;}
     <div class="api-row"><span>Lịch sử:</span><a id="lnkHis" href="/api/lc79/hu/history" target="_blank">/api/lc79/hu/history</a></div>
   </div>
 
-  <div class="foot">
-    <div><span class="dot"></span>Auto cập nhật mỗi 2 giây</div>
-    <div class="credit">👑 {{ credit }}</div>
-  </div>
-</div>
+  <footer class="footer">
+    <div>12-Algo Fast-Decay Precision • v4.0</div>
+    <div class="credit" id="credit"></div>
+  </footer>
+</main>
 
-<div class="modal-overlay" id="detail-modal">
+<div class="modal-overlay" id="detail-modal" onclick="if(event.target===this)closeModals()">
   <div class="modal-box">
     <div class="modal-header">
-      <span>🧠 12 Thuật Toán Bỏ Phiếu</span>
+      <span>12 Thuật Toán Bỏ Phiếu</span>
       <span class="close-btn" onclick="closeModals()">✕</span>
     </div>
     <div style="overflow-y:auto;flex:1;" id="detailContent"></div>
@@ -778,28 +1088,107 @@ body{padding:16px 12px 44px;display:flex;justify-content:center;}
 
 <script>
 let currentBang = 'hu';
+let lastPhiens = { hu: null, md5: null };
 let lastAlgos = [];
+let soundOn = localStorage.getItem('lc79_sound') !== 'false';
+let theme = localStorage.getItem('lc79_theme') || 'dark';
+let audioCtx;
+
+function playSound(type) {
+  if (!soundOn) return;
+  try {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.connect(gain);
+    gain.connect(audioCtx.destination);
+    if (type === 'new') {
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(880, audioCtx.currentTime);
+      osc.frequency.exponentialRampToValueAtTime(1200, audioCtx.currentTime + 0.1);
+      gain.gain.setValueAtTime(0.08, audioCtx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.1);
+      osc.start();
+      osc.stop(audioCtx.currentTime + 0.1);
+    } else if (type === 'win') {
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(600, audioCtx.currentTime);
+      osc.frequency.setValueAtTime(900, audioCtx.currentTime + 0.15);
+      gain.gain.setValueAtTime(0.08, audioCtx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.25);
+      osc.start();
+      osc.stop(audioCtx.currentTime + 0.25);
+    }
+  } catch (e) {}
+}
+
+function syncControls() {
+  document.documentElement.setAttribute('data-theme', theme);
+  const sBtn = document.getElementById('soundBtn');
+  sBtn.textContent = soundOn ? '🔊' : '🔇';
+  sBtn.classList.toggle('active', soundOn);
+}
+syncControls();
+
+function toggleSound() {
+  soundOn = !soundOn;
+  localStorage.setItem('lc79_sound', soundOn);
+  syncControls();
+  if (soundOn) playSound('new');
+}
+
+function toggleTheme() {
+  theme = theme === 'dark' ? 'light' : 'dark';
+  localStorage.setItem('lc79_theme', theme);
+  syncControls();
+}
+
+function toggleNotif() {
+  if (!('Notification' in window)) {
+    showToast('Trình duyệt không hỗ trợ thông báo');
+    return;
+  }
+  if (Notification.permission === 'granted') {
+    document.getElementById('notifBtn').classList.add('active');
+    showToast('Thông báo đã sẵn sàng');
+  } else if (Notification.permission !== 'denied') {
+    Notification.requestPermission().then(p => {
+      if (p === 'granted') {
+        document.getElementById('notifBtn').classList.add('active');
+        showToast('Đã bật thông báo');
+      }
+    });
+  } else {
+    showToast('Thông báo đang bị chặn trên trình duyệt');
+  }
+}
+
+if ('Notification' in window && Notification.permission === 'granted') {
+  document.getElementById('notifBtn').classList.add('active');
+}
 
 function showToast(msg) {
-  const t = document.getElementById('toast');
-  t.textContent = msg;
-  t.classList.add('show');
-  setTimeout(() => t.classList.remove('show'), 2400);
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  setTimeout(() => el.classList.remove('show'), 2300);
 }
+
 function closeModals() {
   document.querySelectorAll('.modal-overlay').forEach(m => m.classList.remove('active'));
 }
+
 function baseUrl(bang) {
   return bang === 'md5' ? '/api/lc79/md5' : '/api/lc79/hu';
 }
+
 function switchTab(bang) {
   if (bang === currentBang) return;
   currentBang = bang;
-  document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.bang === bang));
-  const p = document.getElementById('predSide');
-  p.className = 'pred-side waiting';
-  p.textContent = 'Đang tải...';
-  document.getElementById('confWrap').style.display = 'none';
+  document.querySelectorAll('.seg-btn').forEach(b => b.classList.toggle('active', b.dataset.bang === bang));
+  document.getElementById('predWord').textContent = 'ĐỢI';
+  document.getElementById('predBox').className = 'pred-main';
 
   const base = baseUrl(bang);
   document.getElementById('lnkPred').href = base;
@@ -811,22 +1200,25 @@ function switchTab(bang) {
 
   fetchData();
 }
+
 function copyResult() {
-  const p = document.getElementById('predSide').textContent;
-  const ph = document.getElementById('phienDuDoan').textContent;
+  const word = document.getElementById('predWord').textContent;
+  const phien = document.getElementById('predSession').textContent;
   const conf = document.getElementById('confVal').textContent;
-  if (p === 'Đang tải...') return;
-  const text = `LC79 ${currentBang.toUpperCase()} | Phiên ${ph} | ${p} (${conf})`;
-  navigator.clipboard.writeText(text).then(() => showToast('✅ Đã copy: ' + text));
+  if (word === 'CHỜ' || word === 'ĐỢI') return;
+  const text = `LC79 ${currentBang.toUpperCase()} | ${phien} | ${word} (${conf})`;
+  navigator.clipboard.writeText(text).then(() => showToast('Đã sao chép: ' + text));
 }
+
 function openDetail() {
   document.getElementById('detail-modal').classList.add('active');
   renderDetail();
 }
+
 function renderDetail() {
   const el = document.getElementById('detailContent');
   if (!lastAlgos || !lastAlgos.length) {
-    el.innerHTML = '<div style="padding:14px;text-align:center;font-weight:800;">Chưa có dữ liệu chi tiết</div>';
+    el.innerHTML = '<div style="padding:14px;text-align:center;font-weight:700;">Chưa có dữ liệu chi tiết</div>';
     return;
   }
   el.innerHTML = lastAlgos.map((d, i) => {
@@ -834,10 +1226,10 @@ function renderDetail() {
     return `
       <div class="detail-item">
         <div>
-          <div style="font-weight:900;">${i + 1}. ${d.name}</div>
-          <div style="font-size:9px;color:#555;">Trọng số: ${d.weight}%</div>
+          <div style="font-weight:700;">${i + 1}. ${d.name}</div>
+          <div style="font-size:10px;color:var(--muted);">Trọng số: ${d.weight}%</div>
         </div>
-        <span class="d-pred ${cls}">${d.vote}</span>
+        <span class="d-pred mono ${cls}">${d.vote}</span>
       </div>`;
   }).join('');
 }
@@ -845,73 +1237,92 @@ function renderDetail() {
 async function fetchData() {
   const base = baseUrl(currentBang);
   try {
-    const [rPred, rTk] = await Promise.all([
-      fetch(base + '?detail=1'),
-      fetch(base + '/thongke')
-    ]);
-    const d = await rPred.json();
-    const tk = await rTk.json();
-    if (d.success === false) {
-      document.getElementById('errorBox').innerHTML = `<div class="err">⚠️ ${d.error || 'Lỗi API LC79'}</div>`;
-      return;
-    }
-    document.getElementById('errorBox').innerHTML = '';
-    render(d, tk);
+    const res = await fetch(base + '?format=v4&detail=1');
+    const data = await res.json();
+    render(data);
   } catch (e) {
-    document.getElementById('errorBox').innerHTML = '<div class="err">⚠️ Mất kết nối máy chủ</div>';
+    document.getElementById('errorBox').innerHTML = '<div class="alert">Mất kết nối tới máy chủ</div>';
   }
 }
 
-function render(d, tk) {
-  lastAlgos = d.algos || [];
-  const p = document.getElementById('predSide');
-  p.textContent = d.du_doan === 'TAI' ? 'TÀI' : 'XỈU';
-  p.className = 'pred-side ' + (d.du_doan === 'TAI' ? 'tai' : 'xiu');
+function render(d) {
+  document.getElementById('errorBox').innerHTML = d.error ? `<div class="alert">${d.error}</div>` : '';
+  document.getElementById('credit').textContent = d.credit || '';
+  document.getElementById('tableLabel').textContent = (d.table && d.table.name) || currentBang.toUpperCase();
 
-  document.getElementById('confWrap').style.display = 'flex';
-  document.getElementById('confVal').textContent = d.ti_le + '%';
-  document.getElementById('confFill').style.width = d.ti_le + '%';
-
-  document.getElementById('phienDuDoan').textContent = '#' + d['phien du doan'];
-  document.getElementById('phienTruoc').textContent = '#' + d.phien;
-
-  const kq = document.getElementById('ketqua');
-  kq.textContent = d.ket_qua;
-  kq.className = 'v ' + (d.ket_qua === 'TÀI' ? 'tai' : 'xiu');
-
-  document.getElementById('xucxac').textContent = `${d.chi_tiet || '--'} (${d.tong ?? '--'})`;
-
-  const ds = (tk && tk.danh_sach) || [];
-  const prevItem = ds.length > 1 ? ds[1] : null;
-  const vt = document.getElementById('vantruoc');
-  if (prevItem && prevItem['kết quả']) {
-    const isOk = prevItem['kết quả'].includes('✅');
-    vt.textContent = isOk ? 'ĐÚNG ✅' : 'SAI ❌';
-    vt.className = 'v ' + (isOk ? 'ok' : 'bad');
-  } else {
-    vt.textContent = '--';
-    vt.className = 'v';
+  if (!d.ok || !d.prediction || !d.last_round) {
+    document.getElementById('predWord').textContent = 'CHỜ';
+    document.getElementById('predBox').className = 'pred-main';
+    return;
   }
 
-  const now = new Date();
-  document.getElementById('thoigian').textContent = now.toTimeString().split(' ')[0];
+  const pred = d.prediction;
+  const last = d.last_round;
+  const cau = d.streak_history || { pattern: '', items: [], count: 0, cached_sessions: 0 };
+  const stats = d.stats || { win: 0, loss: 0, total: 0, rate: 0, recent: [] };
+  lastAlgos = pred.algos || [];
 
-  document.getElementById('cauList').innerHTML = (d.cau || '').split('').map(c =>
-    `<div class="cau-cell ${c === 'T' ? 't' : 'x'}">${c}</div>`
+  if (lastPhiens[currentBang] !== null && lastPhiens[currentBang] !== pred.session) {
+    playSound('new');
+    if (pred.previous_result === 'ĐÚNG') {
+      playSound('win');
+      showToast('Ván trước dự đoán ĐÚNG');
+    }
+    if ('Notification' in window && Notification.permission === 'granted' && document.hidden) {
+      new Notification('LC79 AI Studio • Phiên #' + pred.session, {
+        body: `Nhận định: ${pred.label} • Độ tin cậy ${pred.confidence}%`
+      });
+    }
+  }
+  lastPhiens[currentBang] = pred.session;
+
+  const isTai = pred.side === 'TAI';
+  const box = document.getElementById('predBox');
+  box.className = 'pred-main ' + (isTai ? 'tai' : 'xiu');
+  document.getElementById('predWord').textContent = isTai ? 'TÀI' : 'XỈU';
+  document.getElementById('confVal').textContent = pred.confidence + '%';
+  document.getElementById('confBar').style.width = pred.confidence + '%';
+
+  document.getElementById('predSession').textContent = '#' + pred.session;
+  document.getElementById('prevSession').textContent = '#' + last.session;
+
+  const resEl = document.getElementById('prevResult');
+  resEl.textContent = last.label;
+  resEl.className = 'tile-v mono ' + (last.result === 'TAI' ? 'tai' : 'xiu');
+
+  const diceTxt = last.dice_text && last.dice_text !== 'N/A' ? `${last.dice_text} (${last.total})` : `${last.total}`;
+  document.getElementById('diceSum').textContent = diceTxt;
+
+  const chkEl = document.getElementById('prevCheck');
+  chkEl.textContent = pred.previous_result;
+  chkEl.className = 'tile-v mono ' + (pred.previous_result === 'ĐÚNG' ? 'ok' : (pred.previous_result === 'SAI' ? 'bad' : ''));
+
+  document.getElementById('cachedCount').textContent = cau.cached_sessions + ' phiên';
+  document.getElementById('updatedAt').textContent = d.updated_at || '--';
+  document.getElementById('cauCount').textContent = (cau.items.length || 0) + ' phiên';
+
+  document.getElementById('cauList').innerHTML = (cau.items || []).map(c =>
+    `<span class="chip mono ${c === 'T' ? 't' : 'x'}">${c}</span>`
   ).join('');
 
-  if (tk && typeof tk.dung === 'number') {
-    document.getElementById('stTotal').textContent = tk.tong_phien || 0;
-    document.getElementById('stWin').textContent = tk.dung;
-    document.getElementById('stLoss').textContent = tk.sai;
-    document.getElementById('stRate').textContent = tk.ty_le_dung + '%';
+  document.getElementById('stTotal').textContent = stats.total + ' lượt';
+  document.getElementById('stWin').textContent = stats.win;
+  document.getElementById('stLoss').textContent = stats.loss;
+  document.getElementById('stRate').textContent = stats.rate + '%';
 
-    const recentItems = ds.slice(1, 13).reverse();
-    document.getElementById('stRecent').innerHTML = recentItems.map(item => {
-      const ok = (item['kết quả'] || '').includes('✅');
-      return `<div class="recent-cell ${ok ? 'ok' : 'bad'}">${ok ? '✓' : '✕'}</div>`;
-    }).join('');
+  const stStreak = document.getElementById('stStreak');
+  if (stats.streak_type && stats.streak_len > 0) {
+    stStreak.style.display = 'inline-flex';
+    stStreak.textContent = stats.streak_type === 'win'
+      ? `Chuỗi thắng: ${stats.streak_len}`
+      : `Chuỗi thua: ${stats.streak_len}`;
+  } else {
+    stStreak.style.display = 'none';
   }
+
+  document.getElementById('stRecent').innerHTML = (stats.recent || []).map(ok =>
+    `<span class="dot-cell mono ${ok ? 'ok' : 'bad'}">${ok ? '✓' : '✕'}</span>`
+  ).join('');
 
   if (document.getElementById('detail-modal').classList.contains('active')) renderDetail();
 }
@@ -933,14 +1344,18 @@ setInterval(fetchData, 2000);
 # ═══════════════════════════════════════════════════════
 @app.route("/", methods=["GET"])
 def index():
-    return render_template_string(HTML_TEMPLATE, credit=CREDIT)
+    return render_template_string(HTML_TEMPLATE)
 
 
 def _predict_response(channel: str):
     rows = _fetch(channel, force=(request.args.get("force") == "1"))
+    include_algos = (request.args.get("detail") == "1")
+    if request.args.get("format") == "v4":
+        status = 200 if rows else 502
+        return _json_resp(_build_v4_payload(channel, rows, include_algos=include_algos), status=status)
     if not rows:
         return _json_resp({"success": False, "error": f"Không lấy được dữ liệu LC79 {channel.upper()}"}, status=502)
-    return _json_resp(_build_predict(rows, include_algos=(request.args.get("detail") == "1")))
+    return _json_resp(_build_predict(rows, include_algos=include_algos))
 
 
 def _thongke_response(channel: str):
@@ -996,4 +1411,4 @@ def get_lc79_md5_history():
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
-    app.run(host="0.0.0.0", port=port, debug=False)
+    app.run(host="0.0.0.0", port=port, debug=False, threaded=True)
