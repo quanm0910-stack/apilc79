@@ -457,7 +457,7 @@ def _build_predict(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
         "phien du doan": _next_phien(last["phien"]),
         "du_doan": "TAI" if pred_tx == "T" else "XIU",
         "ti_le": ti_le,
-        "cau": "".join(seq[-15:]),
+        "cau": "".join(seq[-20:]),
         "credit": CREDIT,
     }
 
@@ -592,6 +592,8 @@ body{padding:16px 12px 40px;display:flex;justify-content:center;}
 .info .v{font-size:14px;font-weight:900;letter-spacing:.5px;color:#000;}
 .v.tai{color:#FF2222;}
 .v.xiu{color:#0066FF;}
+.v.ok{color:#00AA00;}
+.v.bad{color:#CC0000;}
 
 .cau-box{margin-top:16px;}
 .cau-title{font-size:10px;color:#000;text-transform:uppercase;letter-spacing:2px;font-weight:900;margin-bottom:8px;padding-left:8px;border-left:4px solid #000;}
@@ -609,6 +611,13 @@ body{padding:16px 12px 40px;display:flex;justify-content:center;}
 .stat-pill.win .num{color:#00AA00;}
 .stat-pill.loss .num{color:#CC0000;}
 .stat-pill.rate .num{color:#FF8800;}
+
+.recent-wrap{margin-top:8px;}
+.recent-sub{font-size:9px;color:#000;text-transform:uppercase;letter-spacing:1px;font-weight:900;margin-bottom:5px;}
+.recent-list{display:flex;gap:4px;flex-wrap:wrap;}
+.recent-cell{width:24px;height:24px;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:900;border:2px solid #000;color:#000;}
+.recent-cell.ok{background:#00FF00;}
+.recent-cell.bad{background:#FF5555;}
 
 .copy-btn{display:flex;align-items:center;justify-content:center;gap:8px;width:100%;margin-top:14px;padding:11px;background:#FFFF00;border:3px solid #000;color:#000;font-weight:900;font-size:13px;cursor:pointer;box-shadow:4px 4px 0 #000;text-transform:uppercase;}
 .copy-btn:active{transform:translate(4px,4px);box-shadow:0 0 0 #000;}
@@ -652,23 +661,29 @@ body{padding:16px 12px 40px;display:flex;justify-content:center;}
       <div class="info"><div class="k">Phiên trước</div><div class="v" id="phien">--</div></div>
       <div class="info"><div class="k">Kết quả trước</div><div class="v" id="ketqua">--</div></div>
       <div class="info"><div class="k">Xúc xắc / Tổng</div><div class="v" id="xucxac">--</div></div>
+      <div class="info"><div class="k">Ván trước</div><div class="v" id="vantruoc">--</div></div>
+      <div class="info"><div class="k">Cập nhật</div><div class="v" id="thoigian">--</div></div>
     </div>
 
     <div class="cau-box">
-      <div class="cau-title">CẦU 15 PHIÊN</div>
+      <div class="cau-title">CẦU 20 PHIÊN GẦN NHẤT</div>
       <div class="cau-list" id="cauList"></div>
     </div>
 
     <div class="stats-box">
-      <div class="stats-title">THỐNG KÊ (>10 PHIÊN)</div>
+      <div class="stats-title" id="statsTitle">THỐNG KÊ</div>
       <div class="stats-row">
         <div class="stat-pill win"><div class="num" id="stWin">0</div><div class="lbl">Đúng</div></div>
         <div class="stat-pill loss"><div class="num" id="stLoss">0</div><div class="lbl">Sai</div></div>
         <div class="stat-pill rate"><div class="num" id="stRate">0%</div><div class="lbl">Tỉ lệ</div></div>
       </div>
+      <div class="recent-wrap" id="recentWrap" style="display:none">
+        <div class="recent-sub">10 PHIÊN GẦN NHẤT</div>
+        <div class="recent-list" id="stRecent"></div>
+      </div>
     </div>
 
-    <button class="copy-btn" onclick="copyResult()">📋 Copy Kết Quả</button>
+    <button class="copy-btn" onclick="copyResult()">📋 Copy Dự Đoán</button>
   </div>
 
   <div class="foot">
@@ -709,6 +724,10 @@ function copyResult() {
   navigator.clipboard.writeText(text).then(() => showToast('✅ Đã copy: ' + text));
 }
 
+function pad2(n) {
+  return String(n).padStart(2, '0');
+}
+
 async function fetchData() {
   const base = currentBang === 'md5' ? '/api/md5' : '/api/hu';
   try {
@@ -747,6 +766,9 @@ function render(d, s) {
   kq.className = 'v ' + (d.ket_qua === 'TÀI' ? 'tai' : 'xiu');
 
   document.getElementById('xucxac').textContent = `${d.chi_tiet || '--'} (${d.tong ?? '--'})`;
+
+  const now = new Date();
+  document.getElementById('thoigian').textContent = `${pad2(now.getHours())}:${pad2(now.getMinutes())}:${pad2(now.getSeconds())}`;
   document.getElementById('credit').textContent = '👑 ' + (d.credit || '');
 
   document.getElementById('cauList').innerHTML = (d.cau || '').split('').map(c =>
@@ -754,9 +776,43 @@ function render(d, s) {
   ).join('');
 
   if (s && s.dung !== undefined) {
+    const tongPhien = s.tong_phien || 0;
+    document.getElementById('statsTitle').textContent = tongPhien > 10
+      ? `THỐNG KÊ (${tongPhien} PHIÊN)`
+      : 'THỐNG KÊ (>10 PHIÊN)';
     document.getElementById('stWin').textContent = s.dung || 0;
     document.getElementById('stLoss').textContent = s.sai || 0;
     document.getElementById('stRate').textContent = (s.ty_le_dung || 0) + '%';
+
+    // Lọc các phiên đã có kết quả (bỏ dòng "Đang chờ"), lấy 10 phiên gần nhất
+    const doneList = (s.danh_sach || []).filter(item => {
+      const kqStr = String(item['kết quả'] || '');
+      return kqStr.includes('✅') || kqStr.includes('❌');
+    });
+
+    const vt = document.getElementById('vantruoc');
+    if (doneList.length > 0) {
+      const lastOk = String(doneList[0]['kết quả'] || '').includes('✅');
+      vt.textContent = lastOk ? 'ĐÚNG ✓' : 'SAI ✕';
+      vt.className = 'v ' + (lastOk ? 'ok' : 'bad');
+    } else {
+      vt.textContent = '--';
+      vt.className = 'v';
+    }
+
+    const recent10 = doneList.slice(0, 10).reverse().map(item =>
+      String(item['kết quả'] || '').includes('✅')
+    );
+
+    const recentWrap = document.getElementById('recentWrap');
+    if (recent10.length > 0) {
+      recentWrap.style.display = 'block';
+      document.getElementById('stRecent').innerHTML = recent10.map(ok =>
+        `<div class="recent-cell ${ok ? 'ok' : 'bad'}">${ok ? '✓' : '✕'}</div>`
+      ).join('');
+    } else {
+      recentWrap.style.display = 'none';
+    }
   }
 }
 
