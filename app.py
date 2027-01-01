@@ -1,15 +1,15 @@
 # -*- coding: utf-8 -*-
 """
-LC79 Hũ + MD5 API + Giao diện Neo Brutalism (Gộp vào 1 file app.py)
+LC79 Hũ + MD5 API + Giao diện Neo Brutalism + PIP + JoyBoy36
 GET routes:
-  - GET /                   : giao diện web Neo Brutalism
-  - GET /api/status         : JSON trạng thái & danh sách route
-  - GET /api/hu             : dự đoán bàn Hũ
-  - GET /api/hu/thongke     : thống kê đúng/sai bàn Hũ (lịch sử > 10 phiên)
-  - GET /api/hu/history     : lịch sử phiên bàn Hũ
-  - GET /api/md5            : dự đoán bàn MD5
-  - GET /api/md5/thongke    : thống kê đúng/sai bàn MD5 (lịch sử > 10 phiên)
-  - GET /api/md5/history    : lịch sử phiên bàn MD5
+  - GET /                   : giao diện web
+  - GET /api/status         : JSON trạng thái
+  - GET /api/hu             : dự đoán bàn Hũ  (?engine=fast|jb36|mix)
+  - GET /api/hu/thongke     : thống kê Hũ
+  - GET /api/hu/history     : lịch sử Hũ
+  - GET /api/md5            : dự đoán bàn MD5 (?engine=fast|jb36|mix)
+  - GET /api/md5/thongke    : thống kê MD5
+  - GET /api/md5/history    : lịch sử MD5
 """
 
 import json
@@ -24,7 +24,7 @@ import requests
 from flask import Flask, Response, render_template_string, request
 
 # ═══════════════════════════════════════════════════════
-# CẤU HÌNH UPSTREAM & SERVER
+# CẤU HÌNH
 # ═══════════════════════════════════════════════════════
 DEFAULT_AT = os.environ.get("LC79_AT", "897ccdd1391cdbb50091fe7cd3283dd7")
 
@@ -48,6 +48,7 @@ HTTP_RETRIES = int(os.environ.get("TX_HTTP_RETRIES", "2"))
 REVERSE_MODE = os.environ.get("REVERSE_MODE", "0").strip() in ("1", "true", "True")
 
 MIN_HIST_STATS = 10
+DEFAULT_ENGINE = os.environ.get("TX_ENGINE", "mix").strip().lower()
 
 FDA = {
     "half_life": 8,
@@ -57,10 +58,7 @@ FDA = {
     "prec_weight": 0.5,
 }
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("lc79-app")
 
 app = Flask(__name__)
@@ -91,7 +89,7 @@ def _json_resp(data: Any, status: int = 200) -> Response:
 
 
 # ═══════════════════════════════════════════════════════
-# THUẬT TOÁN 12-ALGO FAST-DECAY PRECISION
+# ENGINE A: 12-ALGO FAST-DECAY PRECISION
 # ═══════════════════════════════════════════════════════
 def _to_bits(hist: List[str]) -> List[int]:
     return [1 if c == "T" else 0 for c in hist]
@@ -107,119 +105,97 @@ def _ema_fast_decay(bits: List[int], half_life: float) -> List[float]:
     return out
 
 
-def algo_1_markov(hist: List[str]) -> int:
-    if len(hist) < 5:
-        return 0
+def algo_1_markov(hist):
+    if len(hist) < 5: return 0
     cur = 1 if hist[-1] == "T" else 0
     trans = {0: [0, 0], 1: [0, 0]}
     for i in range(1, len(hist)):
-        p = 1 if hist[i - 1] == "T" else 0
+        p = 1 if hist[i-1] == "T" else 0
         c = 1 if hist[i] == "T" else 0
         trans[p][c] += 1
     t = trans[cur]
-    if sum(t) == 0:
-        return 0
+    if sum(t) == 0: return 0
     return 1 if t[1] > t[0] else -1
 
 
-def algo_2_ema(hist: List[str]) -> int:
-    if len(hist) < 10:
-        return 0
+def algo_2_ema(hist):
+    if len(hist) < 10: return 0
     bits = _to_bits(hist)
     fast = _ema_fast_decay(bits, 5)[-1]
     slow = _ema_fast_decay(bits, 15)[-1]
     return 1 if fast > slow else -1
 
 
-def algo_3_rsi(hist: List[str], period: int = 14) -> int:
-    if len(hist) < period + 1:
-        return 0
+def algo_3_rsi(hist, period=14):
+    if len(hist) < period + 1: return 0
     bits = _to_bits(hist)
-    d = np.diff(np.array(bits[-(period + 1):], dtype=float))
+    d = np.diff(np.array(bits[-(period+1):], dtype=float))
     gain = float(np.mean(np.clip(d, 0, None)))
     loss = float(-np.mean(np.clip(d, None, 0)))
-    if loss == 0:
-        return 1 if gain > 0 else 0
+    if loss == 0: return 1 if gain > 0 else 0
     rsi = 100.0 - 100.0 / (1.0 + gain / loss)
     return 1 if rsi > 55 else (-1 if rsi < 45 else 0)
 
 
-def algo_4_streak(hist: List[str]) -> int:
-    if len(hist) < 3:
-        return 0
-    last = hist[-1]
-    n = 0
+def algo_4_streak(hist):
+    if len(hist) < 3: return 0
+    last = hist[-1]; n = 0
     for v in reversed(hist):
-        if v == last:
-            n += 1
-        else:
-            break
-    if n >= 3:
-        return -1 if last == "T" else 1
+        if v == last: n += 1
+        else: break
+    if n >= 3: return -1 if last == "T" else 1
     return 0
 
 
-def algo_5_parity(hist: List[str]) -> int:
-    if len(hist) < 6:
-        return 0
-    par = _to_bits(hist[-6:])
-    return 1 if sum(par) >= 4 else (-1 if sum(par) <= 2 else 0)
+def algo_5_parity(hist):
+    if len(hist) < 6: return 0
+    s = sum(_to_bits(hist[-6:]))
+    return 1 if s >= 4 else (-1 if s <= 2 else 0)
 
 
-def algo_6_slope(hist: List[str]) -> int:
-    if len(hist) < 10:
-        return 0
+def algo_6_slope(hist):
+    if len(hist) < 10: return 0
     bits = np.array(_to_bits(hist[-10:]), dtype=float)
     x = np.arange(len(bits), dtype=float)
     slope = float(np.polyfit(x, bits, 1)[0])
     return 1 if slope > 0.05 else (-1 if slope < -0.05 else 0)
 
 
-def algo_7_volatility(hist: List[str]) -> int:
-    if len(hist) < 10:
-        return 0
-    bits = _to_bits(hist[-10:])
-    return 1 if float(np.std(bits)) > 0.45 else -1
+def algo_7_volatility(hist):
+    if len(hist) < 10: return 0
+    return 1 if float(np.std(_to_bits(hist[-10:]))) > 0.45 else -1
 
 
-def algo_8_mode(hist: List[str]) -> int:
-    if len(hist) < 20:
-        return 0
+def algo_8_mode(hist):
+    if len(hist) < 20: return 0
     vals, counts = np.unique(_to_bits(hist[-20:]), return_counts=True)
-    mode = int(vals[int(np.argmax(counts))])
-    return 1 if mode == 1 else -1
+    return 1 if int(vals[int(np.argmax(counts))]) == 1 else -1
 
 
-def algo_9_quantile(hist: List[str]) -> int:
-    if len(hist) < 20:
-        return 0
-    bits = _to_bits(hist[-20:])
-    cur = bits[-1]
+def algo_9_quantile(hist):
+    if len(hist) < 20: return 0
+    bits = _to_bits(hist[-20:]); cur = bits[-1]
     q = float(np.mean(np.array(bits) <= cur))
     return 1 if q > 0.6 else (-1 if q < 0.4 else 0)
 
 
-def algo_10_momentum(hist: List[str]) -> int:
-    if len(hist) < 6:
-        return 0
+def algo_10_momentum(hist):
+    if len(hist) < 6: return 0
     bits = _to_bits(hist)
     m = bits[-1] - bits[-6]
     return 1 if m > 0 else (-1 if m < 0 else 0)
 
 
-def algo_11_ratio(hist: List[str]) -> int:
-    if len(hist) < 12:
-        return 0
+def algo_11_ratio(hist):
+    if len(hist) < 12: return 0
     ratio = float(np.mean(_to_bits(hist[-12:])))
     return 1 if ratio < 0.4 else (-1 if ratio > 0.6 else 0)
 
 
-def algo_12_ewma_precision(hist: List[str]) -> int:
-    if len(hist) < 5:
-        return 0
+def algo_12_ewma_precision(hist):
+    if len(hist) < 5: return 0
     bits = np.array(_to_bits(hist), dtype=float)
-    n = len(bits)
-    ages = np.arange(n - 1, -1, -1, dtype=float)
+    ages = np.arange(len(bits) - 1, -1, -1, dtype=float)
     w = FDA["lambda"] ** ages
     w /= w.sum()
     ewma = float(np.sum(bits * w))
@@ -229,40 +205,317 @@ def algo_12_ewma_precision(hist: List[str]) -> int:
 
 
 ALGO_12 = [
-    algo_1_markov,
-    algo_2_ema,
-    algo_3_rsi,
-    algo_4_streak,
-    algo_5_parity,
-    algo_6_slope,
-    algo_7_volatility,
-    algo_8_mode,
-    algo_9_quantile,
-    algo_10_momentum,
-    algo_11_ratio,
-    algo_12_ewma_precision,
+    algo_1_markov, algo_2_ema, algo_3_rsi, algo_4_streak,
+    algo_5_parity, algo_6_slope, algo_7_volatility, algo_8_mode,
+    algo_9_quantile, algo_10_momentum, algo_11_ratio, algo_12_ewma_precision,
 ]
 
 
 def predict_fast_decay(hist: List[str]) -> Tuple[Optional[str], float]:
-    """Trả (pred 'T'/'X'/None, confidence 0..100)."""
     min_h = min(FDA["min_hist"], max(6, len(hist)))
     if len(hist) < min_h:
         return (None, 0.0)
-
     votes = np.array([fn(hist) for fn in ALGO_12], dtype=float)
     ages = np.arange(len(votes) - 1, -1, -1, dtype=float)
     decay_w = FDA["lambda"] ** ages
     precision_w = np.abs(votes) + FDA["prec_weight"]
     w = decay_w * precision_w
     s = float(w.sum())
-    if s == 0.0:
-        return (None, 0.0)
+    if s == 0.0: return (None, 0.0)
     w /= s
-
     score = float(np.sum(votes * w))
     conf = (score + 1.0) / 2.0
     pred = "T" if score >= FDA["threshold"] else "X"
+    if REVERSE_MODE:
+        pred = "X" if pred == "T" else "T"
+    return (pred, round(min(max(conf, 0.0), 0.99) * 100.0, 1))
+
+
+# ═══════════════════════════════════════════════════════
+# ENGINE B: JOYBOY36
+# ═══════════════════════════════════════════════════════
+JB_WEIGHTS = {"pattern": 1.15, "stat": 1.00, "counter": 0.95, "trend": 0.88}
+
+
+def _jb_vote(pred: int, conf: float = 1.0, typ: str = "stat") -> Dict[str, Any]:
+    return {"pred": pred, "conf": max(0.0, min(1.0, conf)), "type": typ}
+
+
+def jb_01_trend(h):
+    if len(h) < 5: return None
+    r = sum(_to_bits(h[-5:])) / 5
+    if r > 0.6:  return _jb_vote(1, r, "trend")
+    if r < 0.4:  return _jb_vote(0, 1 - r, "trend")
+    return None
+
+
+def jb_02_revert(h):
+    if len(h) < 8: return None
+    r = sum(_to_bits(h[-8:])) / 8
+    if r > 0.75: return _jb_vote(0, r, "counter")
+    if r < 0.25: return _jb_vote(1, 1 - r, "counter")
+    return None
+
+
+def jb_03_momentum(h):
+    if len(h) < 10: return None
+    b = _to_bits(h)
+    recent, old = sum(b[-5:]), sum(b[-10:-5])
+    if recent - old >= 2: return _jb_vote(1, 1.0, "trend")
+    if old - recent >= 2: return _jb_vote(0, 1.0, "trend")
+    return None
+
+
+def _jb_markov(h, order):
+    if len(h) < order + 2: return None
+    b = _to_bits(h)
+    tail = tuple(b[-order:])
+    counts = {0: 0, 1: 0}
+    for i in range(order, len(b)):
+        if tuple(b[i-order:i]) == tail:
+            counts[b[i]] += 1
+    tot = sum(counts.values())
+    if tot == 0: return None
+    if counts[1] > counts[0]: return _jb_vote(1, counts[1] / tot, "stat")
+    if counts[0] > counts[1]: return _jb_vote(0, counts[0] / tot, "stat")
+    return None
+
+
+def jb_04_markov1(h): return _jb_markov(h, 1)
+def jb_05_markov2(h): return _jb_markov(h, 2)
+def jb_06_markov3(h): return _jb_markov(h, 3)
+
+
+def jb_07_stk_follow(h):
+    if len(h) < 3: return None
+    last = h[-1]; n = 0
+    for x in reversed(h):
+        if x == last: n += 1
+        else: break
+    if 2 <= n <= 3:
+        return _jb_vote(1 if last == "T" else 0, 1.0, "pattern")
+    return None
+
+
+def jb_08_stk_break(h):
+    if len(h) < 4: return None
+    last = h[-1]; n = 0
+    for x in reversed(h):
+        if x == last: n += 1
+        else: break
+    if 4 <= n <= 6:
+        return _jb_vote(0 if last == "T" else 1, 1.0, "counter")
+    return None
+
+
+def jb_09_drago9(h):
+    if len(h) < 7: return None
+    last = h[-1]; n = 0
+    for x in reversed(h):
+        if x == last: n += 1
+        else: break
+    if n >= 7:
+        return _jb_vote(1 if last == "T" else 0, 1.0, "pattern")
+    return None
+
+
+def jb_10_pingpong(h):
+    if len(h) < 6: return None
+    b = _to_bits(h[-6:])
+    flips = sum(1 for i in range(1, len(b)) if b[i] != b[i-1])
+    if flips == 5:
+        return _jb_vote(1 - b[-1], 1.0, "pattern")
+    return None
+
+
+def jb_11_pattern46(h):
+    if len(h) < 4: return None
+    s = h[-4:]
+    if s in ("TTXX", "XXTT"):
+        return _jb_vote(1 if s[-1] == "X" else 0, 1.0, "pattern")
+    return None
+
+
+def jb_12_hotzone(h):
+    if len(h) < 8: return None
+    b = _to_bits(h)
+    if sum(b[-4:]) > sum(b[-8:-4]): return _jb_vote(1, 1.0, "stat")
+    if sum(b[-4:]) < sum(b[-8:-4]): return _jb_vote(0, 1.0, "stat")
+    return None
+
+
+def jb_13_runlen(h):
+    if len(h) < 6: return None
+    b = _to_bits(h)
+    runs, cur = [], 1
+    for i in range(1, len(b)):
+        if b[i] == b[i-1]: cur += 1
+        else: runs.append(cur); cur = 1
+    runs.append(cur)
+    avg = sum(runs[:-1]) / max(1, len(runs) - 1) if len(runs) > 1 else 1
+    if runs[-1] >= 2 * avg and runs[-1] >= 3:
+        return _jb_vote(1 - b[-1], 1.0, "counter")
+    return None
+
+
+def jb_14_bayesian(h):
+    if len(h) < 4: return None
+    b = _to_bits(h)
+    w = [1.08 ** i for i in range(len(b))]
+    s = sum(b[i] * w[i] for i in range(len(b))) / sum(w)
+    return _jb_vote(1 if s > 0.5 else 0, abs(s - 0.5) * 2, "stat")
+
+
+def jb_15_cycle_detect(h):
+    if len(h) < 12: return None
+    b = _to_bits(h)
+    for L in range(1, 5):
+        if len(b) < 2 * L: continue
+        if b[-L:] == b[-2*L:-L]:
+            return _jb_vote(1 if b[-L] == 1 else 0, 1.0, "pattern")
+    return None
+
+
+def jb_16_majority_short(h):
+    if len(h) < 7: return None
+    s = sum(_to_bits(h[-7:]))
+    if s >= 5: return _jb_vote(1, s / 7, "trend")
+    if s <= 2: return _jb_vote(0, (7 - s) / 7, "trend")
+    return None
+
+
+def _jb_ngram(h, n):
+    if len(h) < n + 2: return None
+    b = _to_bits(h)
+    tail = tuple(b[-n:])
+    counts = {0: 0, 1: 0}
+    for i in range(n, len(b)):
+        if tuple(b[i-n:i]) == tail:
+            counts[b[i]] += 1
+    tot = sum(counts.values())
+    if tot == 0: return None
+    if counts[1] > counts[0]: return _jb_vote(1, counts[1] / tot, "stat")
+    if counts[0] > counts[1]: return _jb_vote(0, counts[0] / tot, "stat")
+    return None
+
+
+def jb_17_ngram2(h): return _jb_ngram(h, 2)
+def jb_18_ngram3(h): return _jb_ngram(h, 3)
+def jb_19_ngram4(h): return _jb_ngram(h, 4)
+def jb_20_ngram5(h): return _jb_ngram(h, 5)
+
+
+def jb_21_markov4(h): return _jb_markov(h, 4)
+def jb_22_markov5(h): return _jb_markov(h, 5)
+def jb_23_markov6(h): return _jb_markov(h, 6)
+
+
+def jb_24_cau_bet(h):
+    if len(h) < 4: return None
+    last = h[-1]; n = 0
+    for x in reversed(h):
+        if x == last: n += 1
+        else: break
+    if n >= 8: return _jb_vote(0 if last == "T" else 1, 1.0, "counter")
+    if n >= 4: return _jb_vote(1 if last == "T" else 0, 1.0, "pattern")
+    return None
+
+
+def jb_25_cau_11(h):
+    if len(h) < 10: return None
+    b = _to_bits(h[-10:])
+    flips = sum(1 for i in range(1, len(b)) if b[i] != b[i-1])
+    if flips / 9 >= 0.85:
+        return _jb_vote(1 - b[-1], 1.0, "pattern")
+    return None
+
+
+def _jb_shape(h, shape):
+    """Detect shape [a,b,...] repeating; predict next."""
+    pat = []
+    for v in shape:
+        pat.extend([None] * v)  # placeholder
+    total = sum(shape)
+    if len(h) < total * 2: return None
+    b = _to_bits(h[-(total * 2):])
+    # Try split into blocks of len=shape[i]
+    idx = 0
+    blocks = []
+    for v in shape:
+        blocks.append(b[idx:idx+v]); idx += v
+    # All blocks must be uniform
+    for blk in blocks:
+        if len(set(blk)) != 1: return None
+    vals = [blk[0] for blk in blocks]
+    # Alternating pattern?
+    if all(vals[i] != vals[i+1] for i in range(len(vals)-1)):
+        return _jb_vote(vals[0], 1.0, "pattern")
+    return None
+
+
+def jb_26_cau_22(h): return _jb_shape(h, [2, 2])
+def jb_27_cau_33(h): return _jb_shape(h, [3, 3])
+def jb_28_cau_313(h): return _jb_shape(h, [3, 1, 3])
+def jb_29_cau_212(h): return _jb_shape(h, [2, 1, 2])
+
+def jb_30_shape_22(h): return _jb_shape(h, [2, 2])
+def jb_31_shape_33(h): return _jb_shape(h, [3, 3])
+def jb_32_shape_44(h): return _jb_shape(h, [4, 4])
+def jb_33_shape_313(h): return _jb_shape(h, [3, 1, 3])
+def jb_34_shape_212(h): return _jb_shape(h, [2, 1, 2])
+
+
+def jb_35_mean_revert(h):
+    if len(h) < 20: return None
+    r = sum(_to_bits(h[-20:])) / 20
+    if r >= 0.65: return _jb_vote(0, r, "counter")
+    if r <= 0.35: return _jb_vote(1, 1 - r, "counter")
+    return None
+
+
+def jb_36_freq_shift(h):
+    if len(h) < 16: return None
+    b = _to_bits(h)
+    if sum(b[-8:]) > sum(b[-16:-8]): return _jb_vote(1, 1.0, "stat")
+    if sum(b[-8:]) < sum(b[-16:-8]): return _jb_vote(0, 1.0, "stat")
+    return None
+
+
+JB_36 = [
+    jb_01_trend, jb_02_revert, jb_03_momentum, jb_04_markov1, jb_05_markov2,
+    jb_06_markov3, jb_07_stk_follow, jb_08_stk_break, jb_09_drago9,
+    jb_10_pingpong, jb_11_pattern46, jb_12_hotzone, jb_13_runlen,
+    jb_14_bayesian, jb_15_cycle_detect, jb_16_majority_short,
+    jb_17_ngram2, jb_18_ngram3, jb_19_ngram4, jb_20_ngram5,
+    jb_21_markov4, jb_22_markov5, jb_23_markov6, jb_24_cau_bet,
+    jb_25_cau_11, jb_26_cau_22, jb_27_cau_33, jb_28_cau_313,
+    jb_29_cau_212, jb_30_shape_22, jb_31_shape_33, jb_32_shape_44,
+    jb_33_shape_313, jb_34_shape_212, jb_35_mean_revert, jb_36_freq_shift,
+]
+
+
+def predict_joyboy36(hist: List[str]) -> Tuple[Optional[str], float]:
+    if len(hist) < 5:
+        return (None, 0.0)
+
+    scores = {0: 0.0, 1: 0.0}
+    for fn in JB_36:
+        try:
+            v = fn(hist)
+        except Exception:
+            v = None
+        if v is None:
+            continue
+        w = JB_WEIGHTS.get(v["type"], 1.0)
+        scores[v["pred"]] += v["conf"] * w
+
+    tot = scores[0] + scores[1]
+    if tot == 0:
+        return (None, 0.0)
+
+    pred_bit = 1 if scores[1] >= scores[0] else 0
+    conf = max(scores[0], scores[1]) / tot
+    pred = "T" if pred_bit == 1 else "X"
 
     if REVERSE_MODE:
         pred = "X" if pred == "T" else "T"
@@ -271,7 +524,45 @@ def predict_fast_decay(hist: List[str]) -> Tuple[Optional[str], float]:
 
 
 # ═══════════════════════════════════════════════════════
-# PARSE & FETCH UPSTREAM
+# ENGINE DISPATCHER
+# ═══════════════════════════════════════════════════════
+def predict_with_engine(hist: List[str], engine: str) -> Tuple[Optional[str], float, str]:
+    """Returns (pred, conf, engine_used)."""
+    eng = (engine or DEFAULT_ENGINE).lower()
+    if eng not in ("fast", "jb36", "mix"):
+        eng = "mix"
+
+    if eng == "fast":
+        p, c = predict_fast_decay(hist)
+        return (p, c, "fast")
+
+    if eng == "jb36":
+        p, c = predict_joyboy36(hist)
+        return (p, c, "jb36")
+
+    # mix: combine both engines weighted
+    p1, c1 = predict_fast_decay(hist)
+    p2, c2 = predict_joyboy36(hist)
+    if p1 is None and p2 is None:
+        return (None, 0.0, "mix")
+    if p1 is None:
+        return (p2, c2, "mix")
+    if p2 is None:
+        return (p1, c1, "mix")
+
+    # Weighted vote (fast has slightly higher priority when conflict, weight 1.0 vs 0.9)
+    s_t = 0.0
+    s_x = 0.0
+    for p, c, wt in ((p1, c1, 1.0), (p2, c2, 0.9)):
+        if p == "T": s_t += c * wt
+        else: s_x += c * wt
+    pred = "T" if s_t >= s_x else "X"
+    conf = (max(s_t, s_x) / (s_t + s_x)) * 100.0 if (s_t + s_x) > 0 else 50.0
+    return (pred, round(min(max(conf, 0.0), 0.99), 1), "mix")
+
+
+# ═══════════════════════════════════════════════════════
+# PARSE & FETCH
 # ═══════════════════════════════════════════════════════
 _cache: Dict[str, Dict[str, Any]] = {
     "hu": {"rows": None, "ts": 0.0},
@@ -286,32 +577,23 @@ BROWSER_HEADERS = {
 }
 
 
-def _norm_tx(v: Any) -> Optional[str]:
-    if v is None:
-        return None
-    if isinstance(v, bool):
-        return "T" if v else "X"
+def _norm_tx(v):
+    if v is None: return None
+    if isinstance(v, bool): return "T" if v else "X"
     if isinstance(v, (int, float)):
-        if int(v) == 1:
-            return "T"
-        if int(v) == 0:
-            return "X"
+        if int(v) == 1: return "T"
+        if int(v) == 0: return "X"
         return None
     s = str(v).strip().upper()
-    s = s.replace("À", "A").replace("Ỉ", "I").replace("Ị", "I").replace("Ì", "I")
-    if s in ("T", "TAI", "BIG", "1", "TRUE"):
-        return "T"
-    if s in ("X", "XIU", "SMALL", "0", "FALSE"):
-        return "X"
-    if "TAI" in s and "XIU" not in s:
-        return "T"
-    if "XIU" in s:
-        return "X"
+    if s in ("T", "TAI", "BIG", "1", "TRUE"): return "T"
+    if s in ("X", "XIU", "SMALL", "0", "FALSE"): return "X"
+    if "TAI" in s and "XIU" not in s: return "T"
+    if "XIU" in s: return "X"
     return None
 
 
-def _extract_rows(payload: Any) -> List[Dict[str, Any]]:
-    items: List[Dict[str, Any]] = []
+def _extract_rows(payload):
+    items = []
     if isinstance(payload, list):
         items = [x for x in payload if isinstance(x, dict)]
     elif isinstance(payload, dict):
@@ -320,95 +602,71 @@ def _extract_rows(payload: Any) -> List[Dict[str, Any]]:
                 items = [x for x in payload[k] if isinstance(x, dict)]
                 break
 
-    rows: List[Dict[str, Any]] = []
+    rows = []
     for it in items:
         raw_res = it.get("resultTruyenThong") or it.get("ket_qua") or it.get("result")
         tx = _norm_tx(raw_res)
 
-        dices: List[int] = []
+        dices = []
         raw_dice = it.get("dices") or it.get("xuc_xac") or it.get("dice")
         if isinstance(raw_dice, (list, tuple)):
             for x in raw_dice[:3]:
                 try:
                     iv = int(x)
-                    if 1 <= iv <= 6:
-                        dices.append(iv)
-                except Exception:
-                    pass
+                    if 1 <= iv <= 6: dices.append(iv)
+                except Exception: pass
 
         raw_tot = it.get("point") if it.get("point") is not None else it.get("tong")
-        tot: Optional[int] = None
+        tot = None
         if raw_tot is not None:
-            try:
-                tot = int(float(raw_tot))
-            except Exception:
-                tot = None
-        if tot is None and len(dices) == 3:
-            tot = sum(dices)
-
-        if tx is None and tot is not None:
-            tx = "T" if tot >= 11 else "X"
-        if tx not in ("T", "X"):
-            continue
+            try: tot = int(float(raw_tot))
+            except Exception: tot = None
+        if tot is None and len(dices) == 3: tot = sum(dices)
+        if tx is None and tot is not None: tx = "T" if tot >= 11 else "X"
+        if tx not in ("T", "X"): continue
 
         raw_id = it.get("id")
         if raw_id is None:
             for alt in ("phien", "session", "sessionId", "round"):
                 if it.get(alt) is not None:
-                    raw_id = it.get(alt)
-                    break
-
+                    raw_id = it.get(alt); break
         if raw_id is not None and str(raw_id).strip() != "":
             m = re.search(r"\d+", str(raw_id))
-            pid: Any = int(m.group(0)) if m else str(raw_id).strip()
+            pid = int(m.group(0)) if m else str(raw_id).strip()
         else:
             continue
 
         d1 = dices[0] if len(dices) >= 1 else None
         d2 = dices[1] if len(dices) >= 2 else None
         d3 = dices[2] if len(dices) >= 3 else None
-        chi_tiet = f"{d1}-{d2}-{d3}" if (d1 is not None and d2 is not None and d3 is not None) else ""
+        chi_tiet = f"{d1}-{d2}-{d3}" if (d1 and d2 and d3) else ""
         ket_qua_label = "Tài" if tx == "T" else "Xỉu"
         thoi_gian = str(it.get("thoi_gian") or it.get("time") or "")
 
         rows.append({
-            "phien": pid,
-            "xuc_xac": dices,
-            "xuc_xac1": d1,
-            "xuc_xac2": d2,
-            "xuc_xac3": d3,
-            "tong": tot,
-            "ket_qua": ket_qua_label,
-            "thoi_gian": thoi_gian,
-            "tx": tx,
-            "chi_tiet": chi_tiet,
+            "phien": pid, "xuc_xac": dices,
+            "xuc_xac1": d1, "xuc_xac2": d2, "xuc_xac3": d3,
+            "tong": tot, "ket_qua": ket_qua_label,
+            "thoi_gian": thoi_gian, "tx": tx, "chi_tiet": chi_tiet,
         })
 
     if rows and all(isinstance(r["phien"], int) for r in rows):
         rows.sort(key=lambda r: r["phien"])
 
-    seen = set()
-    uniq: List[Dict[str, Any]] = []
+    seen = set(); uniq = []
     for r in rows:
         k = str(r["phien"])
-        if k in seen:
-            continue
-        seen.add(k)
-        uniq.append(r)
+        if k in seen: continue
+        seen.add(k); uniq.append(r)
     return uniq
 
 
-def _fetch(channel: str, force: bool = False) -> Optional[List[Dict[str, Any]]]:
+def _fetch(channel, force=False):
     base_url = HU_UPSTREAM if channel == "hu" else MD5_UPSTREAM
-    slot = _cache[channel]
-    now = time.time()
-
+    slot = _cache[channel]; now = time.time()
     if not force and slot["rows"] is not None and (now - slot["ts"]) < CACHE_TTL:
         return slot["rows"]
-
-    if not base_url:
-        return slot["rows"]
-
+    if not base_url: return slot["rows"]
     sep = "&" if "?" in base_url else "?"
     url = f"{base_url}{sep}_t={int(now * 1000)}"
 
@@ -418,33 +676,28 @@ def _fetch(channel: str, force: bool = False) -> Optional[List[Dict[str, Any]]]:
             resp.raise_for_status()
             rows = _extract_rows(resp.json())
             if rows:
-                if len(rows) > TARGET_SESSIONS:
-                    rows = rows[-TARGET_SESSIONS:]
-                slot["rows"] = rows
-                slot["ts"] = now
+                if len(rows) > TARGET_SESSIONS: rows = rows[-TARGET_SESSIONS:]
+                slot["rows"] = rows; slot["ts"] = now
                 return rows
         except Exception as exc:
             log.warning("[%s] attempt %d failed: %s", channel, attempt, type(exc).__name__)
-            if attempt < HTTP_RETRIES:
-                time.sleep(0.5 * attempt)
-
+            if attempt < HTTP_RETRIES: time.sleep(0.5 * attempt)
     return slot["rows"]
 
 
 # ═══════════════════════════════════════════════════════
-# BUILD JSON THEO MẪU HITCLUB
+# BUILD JSON
 # ═══════════════════════════════════════════════════════
-def _next_phien(phien_val: Any) -> Any:
-    if isinstance(phien_val, int):
-        return phien_val + 1
+def _next_phien(phien_val):
+    if isinstance(phien_val, int): return phien_val + 1
     m = re.search(r"\d+", str(phien_val or ""))
     return (int(m.group(0)) + 1) if m else None
 
 
-def _build_predict(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+def _build_predict(rows: List[Dict[str, Any]], engine: str = "mix") -> Dict[str, Any]:
     last = rows[-1]
     seq = [r["tx"] for r in rows]
-    pred_tx, ti_le = predict_fast_decay(seq)
+    pred_tx, ti_le, eng_used = predict_with_engine(seq, engine)
     if pred_tx is None:
         pred_tx = "T" if seq.count("T") >= seq.count("X") else "X"
         ti_le = 50.0
@@ -459,38 +712,27 @@ def _build_predict(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
         "ti_le": ti_le,
         "cau": "".join(seq[-20:]),
         "credit": CREDIT,
+        "engine": eng_used,
     }
 
 
-def _build_thongke(rows: List[Dict[str, Any]], pred_now: Dict[str, Any]) -> Dict[str, Any]:
+def _build_thongke(rows: List[Dict[str, Any]], pred_now: Dict[str, Any], engine: str = "mix") -> Dict[str, Any]:
     seq = [r["tx"] for r in rows]
-
-    # Lịch sử trên 10 phiên mới lụm thống kê
     if len(seq) <= MIN_HIST_STATS:
         return {
-            "tong_phien": len(rows),
-            "dung": 0,
-            "sai": 0,
-            "ty_le_dung": 0.0,
-            "danh_sach": [],
+            "tong_phien": len(rows), "dung": 0, "sai": 0,
+            "ty_le_dung": 0.0, "danh_sach": [], "engine": engine,
         }
 
-    dung = 0
-    sai = 0
-    evals: List[Dict[str, Any]] = []
-
+    dung = 0; sai = 0; evals = []
     for i in range(MIN_HIST_STATS, len(seq)):
         sub = seq[:i]
-        p_tx, conf = predict_fast_decay(sub)
-        if p_tx is None:
-            continue
+        p_tx, conf, _ = predict_with_engine(sub, engine)
+        if p_tx is None: continue
         actual_tx = seq[i]
         ok = (p_tx == actual_tx)
-        if ok:
-            dung += 1
-        else:
-            sai += 1
-
+        if ok: dung += 1
+        else: sai += 1
         actual_label = "TAI" if actual_tx == "T" else "XIU"
         evals.append({
             "phien du doan": rows[i]["phien"],
@@ -499,7 +741,7 @@ def _build_thongke(rows: List[Dict[str, Any]], pred_now: Dict[str, Any]) -> Dict
             "kết quả": f"{actual_label} {'✅️' if ok else '❌️'}",
         })
 
-    danh_sach: List[Dict[str, Any]] = []
+    danh_sach = []
     if pred_now.get("phien du doan") is not None:
         danh_sach.append({
             "phien du doan": pred_now["phien du doan"],
@@ -513,39 +755,29 @@ def _build_thongke(rows: List[Dict[str, Any]], pred_now: Dict[str, Any]) -> Dict
     ty_le_dung = round((dung / tong_lan) * 100.0, 1) if tong_lan > 0 else 0.0
 
     return {
-        "tong_phien": len(rows),
-        "dung": dung,
-        "sai": sai,
-        "ty_le_dung": ty_le_dung,
-        "danh_sach": danh_sach,
+        "tong_phien": len(rows), "dung": dung, "sai": sai,
+        "ty_le_dung": ty_le_dung, "danh_sach": danh_sach, "engine": engine,
     }
 
 
-def _build_history(rows: List[Dict[str, Any]], limit_raw: Optional[str] = None) -> List[Dict[str, Any]]:
+def _build_history(rows, limit_raw=None):
     view = rows
     if limit_raw:
-        try:
-            view = rows[-max(1, int(limit_raw)):]
-        except ValueError:
-            pass
-
+        try: view = rows[-max(1, int(limit_raw)):]
+        except ValueError: pass
     return [
         {
-            "phien": str(r["phien"]),
-            "xuc_xac": r["xuc_xac"],
-            "xuc_xac1": r["xuc_xac1"],
-            "xuc_xac2": r["xuc_xac2"],
-            "xuc_xac3": r["xuc_xac3"],
-            "tong": r["tong"],
-            "ket_qua": r["ket_qua"],
-            "thoi_gian": r["thoi_gian"],
+            "phien": str(r["phien"]), "xuc_xac": r["xuc_xac"],
+            "xuc_xac1": r["xuc_xac1"], "xuc_xac2": r["xuc_xac2"],
+            "xuc_xac3": r["xuc_xac3"], "tong": r["tong"],
+            "ket_qua": r["ket_qua"], "thoi_gian": r["thoi_gian"],
         }
         for r in reversed(view)
     ]
 
 
 # ═══════════════════════════════════════════════════════
-# GIAO DIỆN NEO BRUTALISM
+# GIAO DIỆN NEO BRUTALISM + PIP
 # ═══════════════════════════════════════════════════════
 HTML_TEMPLATE = r"""
 <!DOCTYPE html>
@@ -560,87 +792,99 @@ HTML_TEMPLATE = r"""
 *{box-sizing:border-box;margin:0;padding:0;font-family:'Space Mono','Courier New',monospace;user-select:none;-webkit-user-select:none;}
 html,body{width:100%;height:100%;overflow-x:hidden;background:#F0F0F0;}
 body{padding:16px 12px 40px;display:flex;justify-content:center;}
-
 .wrap{width:100%;max-width:480px;}
-
 .brand{text-align:center;margin-bottom:14px;}
 .brand h1{font-size:22px;font-weight:900;letter-spacing:2px;text-transform:uppercase;background:#FFFF00;display:inline-block;padding:6px 14px;border:3px solid #000;box-shadow:4px 4px 0 #000;}
 .brand p{font-size:10px;color:#555;margin-top:8px;font-weight:700;letter-spacing:1px;text-transform:uppercase;}
-
 .tabs{display:flex;gap:0;margin-bottom:14px;border:3px solid #000;box-shadow:4px 4px 0 #000;}
 .tab{flex:1;padding:12px 10px;text-align:center;font-size:12px;font-weight:900;letter-spacing:.5px;cursor:pointer;color:#000;background:#FFF;text-transform:uppercase;transition:.15s;}
 .tab.active{background:#00FF00;}
 .tab+.tab{border-left:3px solid #000;}
-
+.engine-bar{display:flex;gap:0;margin-bottom:14px;border:3px solid #000;box-shadow:4px 4px 0 #000;}
+.eng-btn{flex:1;padding:8px 6px;text-align:center;font-size:10px;font-weight:900;cursor:pointer;color:#000;background:#FFF;text-transform:uppercase;transition:.15s;letter-spacing:.5px;}
+.eng-btn.active{background:#FF8800;color:#000;}
+.eng-btn+.eng-btn{border-left:3px solid #000;}
 .card{background:#FFF;border:3px solid #000;box-shadow:6px 6px 0 #000;padding:16px;margin-bottom:14px;}
 .pred-label{font-size:10px;color:#000;text-transform:uppercase;letter-spacing:2px;text-align:center;margin-bottom:12px;font-weight:900;background:#FFFF00;display:inline-block;padding:3px 8px;border:2px solid #000;margin-left:50%;transform:translateX(-50%);}
 .pred-side{text-align:center;font-size:52px;font-weight:900;line-height:1;letter-spacing:3px;padding:8px 0;transition:.3s;}
 .pred-side.tai{color:#FF2222;text-shadow:3px 3px 0 #000;}
 .pred-side.xiu{color:#0066FF;text-shadow:3px 3px 0 #000;}
 .pred-side.waiting{font-size:18px;color:#888;letter-spacing:1px;}
-
 .conf-wrap{display:flex;align-items:center;justify-content:center;gap:10px;margin-top:12px;}
 .conf-chip{display:inline-flex;align-items:center;gap:8px;padding:6px 12px;background:#F0F0F0;border:2px solid #000;box-shadow:2px 2px 0 #000;}
 .conf-chip .lbl{font-size:10px;color:#000;text-transform:uppercase;letter-spacing:1px;font-weight:900;}
 .conf-chip .val{font-size:14px;font-weight:900;color:#000;}
 .conf-bar{width:90px;height:8px;background:#FFF;border:2px solid #000;overflow:hidden;}
 .conf-fill{height:100%;width:0%;background:#00FF00;transition:width .5s;}
-
+.fire-tag{display:none;margin-left:6px;font-size:16px;}
+.fire-tag.show{display:inline;}
 .grid{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:16px;}
 .info{background:#F0F0F0;border:2px solid #000;padding:8px 10px;box-shadow:2px 2px 0 #000;}
 .info .k{font-size:9px;color:#000;text-transform:uppercase;letter-spacing:1px;font-weight:900;margin-bottom:3px;}
 .info .v{font-size:14px;font-weight:900;letter-spacing:.5px;color:#000;}
-.v.tai{color:#FF2222;}
-.v.xiu{color:#0066FF;}
-.v.ok{color:#00AA00;}
-.v.bad{color:#CC0000;}
-
+.v.tai{color:#FF2222;} .v.xiu{color:#0066FF;} .v.ok{color:#00AA00;} .v.bad{color:#CC0000;}
 .cau-box{margin-top:16px;}
 .cau-title{font-size:10px;color:#000;text-transform:uppercase;letter-spacing:2px;font-weight:900;margin-bottom:8px;padding-left:8px;border-left:4px solid #000;}
 .cau-list{display:flex;flex-wrap:wrap;gap:4px;}
 .cau-cell{width:26px;height:26px;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:900;border:2px solid #000;}
 .cau-cell.t{background:#FF5555;color:#000;}
 .cau-cell.x{background:#55AAFF;color:#000;}
-
 .stats-box{margin-top:16px;padding:10px;background:#F0F0F0;border:2px solid #000;box-shadow:2px 2px 0 #000;}
 .stats-title{font-size:10px;color:#000;text-transform:uppercase;letter-spacing:2px;font-weight:900;margin-bottom:8px;padding-left:8px;border-left:4px solid #000;}
 .stats-row{display:flex;gap:6px;margin-bottom:8px;}
 .stat-pill{flex:1;text-align:center;padding:6px;background:#FFF;border:2px solid #000;box-shadow:2px 2px 0 #000;}
 .stat-pill .num{font-size:16px;font-weight:900;}
 .stat-pill .lbl{font-size:9px;color:#000;text-transform:uppercase;letter-spacing:.5px;margin-top:2px;font-weight:900;}
-.stat-pill.win .num{color:#00AA00;}
-.stat-pill.loss .num{color:#CC0000;}
-.stat-pill.rate .num{color:#FF8800;}
-
+.stat-pill.win .num{color:#00AA00;} .stat-pill.loss .num{color:#CC0000;} .stat-pill.rate .num{color:#FF8800;}
 .recent-wrap{margin-top:8px;}
 .recent-sub{font-size:9px;color:#000;text-transform:uppercase;letter-spacing:1px;font-weight:900;margin-bottom:5px;}
 .recent-list{display:flex;gap:4px;flex-wrap:wrap;}
 .recent-cell{width:24px;height:24px;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:900;border:2px solid #000;color:#000;}
-.recent-cell.ok{background:#00FF00;}
-.recent-cell.bad{background:#FF5555;}
-
+.recent-cell.ok{background:#00FF00;} .recent-cell.bad{background:#FF5555;}
 .copy-btn{display:flex;align-items:center;justify-content:center;gap:8px;width:100%;margin-top:14px;padding:11px;background:#FFFF00;border:3px solid #000;color:#000;font-weight:900;font-size:13px;cursor:pointer;box-shadow:4px 4px 0 #000;text-transform:uppercase;}
 .copy-btn:active{transform:translate(4px,4px);box-shadow:0 0 0 #000;}
-
 .err{background:#FF5555;border:3px solid #000;color:#000;padding:10px 14px;font-size:12px;margin-bottom:12px;font-weight:900;box-shadow:4px 4px 0 #000;text-transform:uppercase;}
 .foot{text-align:center;font-size:11px;color:#555;margin-top:14px;font-weight:700;}
 .dot{display:inline-block;width:8px;height:8px;background:#00AA00;border:2px solid #000;margin-right:6px;vertical-align:middle;}
 .credit{margin-top:8px;font-size:11px;color:#000;font-weight:900;background:#FFFF00;display:inline-block;padding:3px 10px;border:2px solid #000;box-shadow:2px 2px 0 #000;}
-
 .toast{position:fixed;bottom:24px;left:50%;transform:translateX(-50%) translateY(80px);background:#000;color:#FFFF00;padding:12px 20px;border:3px solid #FFFF00;font-size:13px;font-weight:900;box-shadow:4px 4px 0 #FFFF00;opacity:0;transition:.3s;z-index:9999;pointer-events:none;text-transform:uppercase;max-width:90%;}
 .toast.show{opacity:1;transform:translateX(-50%) translateY(0);}
+
+/* ═══ PIP FLOATING WIDGET ═══ */
+#pipFAB{position:fixed;right:14px;bottom:80px;width:56px;height:56px;border-radius:50%;background:#FFFF00;border:3px solid #000;box-shadow:4px 4px 0 #000;display:flex;align-items:center;justify-content:center;font-size:26px;cursor:pointer;z-index:9998;transition:.15s;touch-action:none;}
+#pipFAB:active{transform:translate(3px,3px);box-shadow:1px 1px 0 #000;}
+
+#pipWin{position:fixed;right:14px;bottom:150px;width:170px;background:#FFF;border:3px solid #000;box-shadow:6px 6px 0 #000;z-index:9997;display:none;touch-action:none;}
+#pipWin.show{display:block;}
+.pip-head{background:#000;color:#FFFF00;font-size:10px;font-weight:900;padding:4px 8px;display:flex;justify-content:space-between;align-items:center;cursor:move;text-transform:uppercase;letter-spacing:1px;}
+.pip-head .close{background:#FF2222;color:#FFF;border:2px solid #000;width:18px;height:18px;display:flex;align-items:center;justify-content:center;font-size:12px;cursor:pointer;line-height:1;}
+.pip-body{padding:8px;}
+.pip-side{font-size:30px;font-weight:900;text-align:center;line-height:1;letter-spacing:2px;margin-bottom:4px;}
+.pip-side.tai{color:#FF2222;text-shadow:2px 2px 0 #000;}
+.pip-side.xiu{color:#0066FF;text-shadow:2px 2px 0 #000;}
+.pip-side.waiting{font-size:14px;color:#888;}
+.pip-meta{font-size:9px;color:#000;font-weight:900;text-align:center;margin-top:4px;letter-spacing:.5px;text-transform:uppercase;}
+.pip-conf{font-size:11px;font-weight:900;text-align:center;margin-top:2px;}
+.pip-conf .fire{color:#FF8800;}
+.pip-bang{font-size:8px;text-align:center;background:#FFFF00;border-top:2px solid #000;padding:2px;font-weight:900;text-transform:uppercase;letter-spacing:1px;}
 </style>
 </head>
 <body>
 <div class="wrap">
   <div class="brand">
     <h1>🎲 LC79 TÀI XỈU AI</h1>
-    <p>12-Algo Fast-Decay • Neo Brutalism</p>
+    <p>JoyBoy36 • Fast-Decay • PIP • Neo Brutalism</p>
   </div>
 
   <div class="tabs">
     <div class="tab active" data-bang="hu" onclick="switchTab('hu')">🎯 HŨ</div>
     <div class="tab" data-bang="md5" onclick="switchTab('md5')">💎 MD5</div>
+  </div>
+
+  <div class="engine-bar">
+    <div class="eng-btn" data-eng="fast" onclick="switchEngine('fast')">FAST 12</div>
+    <div class="eng-btn active" data-eng="mix" onclick="switchEngine('mix')">MIX</div>
+    <div class="eng-btn" data-eng="jb36" onclick="switchEngine('jb36')">JOYBOY 36</div>
   </div>
 
   <div id="errorBox"></div>
@@ -653,6 +897,7 @@ body{padding:16px 12px 40px;display:flex;justify-content:center;}
         <span class="lbl">Tin cậy</span>
         <div class="conf-bar"><div class="conf-fill" id="confFill"></div></div>
         <span class="val" id="confVal">0%</span>
+        <span class="fire-tag" id="fireTag">🔥</span>
       </div>
     </div>
 
@@ -692,10 +937,30 @@ body{padding:16px 12px 40px;display:flex;justify-content:center;}
   </div>
 </div>
 
+<!-- PIP FAB -->
+<div id="pipFAB" title="Bật PIP">🎈</div>
+
+<!-- PIP WINDOW -->
+<div id="pipWin">
+  <div class="pip-head" id="pipHead">
+    <span>🎈 PIP</span>
+    <span class="close" onclick="closePip()">×</span>
+  </div>
+  <div class="pip-body">
+    <div class="pip-side waiting" id="pipSide">--</div>
+    <div class="pip-meta" id="pipMeta">--</div>
+    <div class="pip-conf" id="pipConf">--</div>
+  </div>
+  <div class="pip-bang" id="pipBang">HŨ</div>
+</div>
+
 <div id="toast" class="toast"></div>
 
 <script>
 let currentBang = 'hu';
+let currentEngine = 'mix';
+let pipOn = false;
+let lastData = null;
 
 function showToast(msg) {
   const t = document.getElementById('toast');
@@ -715,25 +980,31 @@ function switchTab(bang) {
   fetchData();
 }
 
+function switchEngine(eng) {
+  if (eng === currentEngine) return;
+  currentEngine = eng;
+  document.querySelectorAll('.eng-btn').forEach(b => b.classList.toggle('active', b.dataset.eng === eng));
+  fetchData();
+}
+
 function copyResult() {
   const p = document.getElementById('predSide').textContent;
   const ph = document.getElementById('phienDuDoan').textContent;
   const conf = document.getElementById('confVal').textContent;
   if (p === 'Đang tải...' || p === 'Đang chờ...') return;
-  const text = `LC79 ${currentBang.toUpperCase()} | Phiên ${ph} | ${p} | Tin cậy: ${conf}`;
+  const text = `LC79 ${currentBang.toUpperCase()} [${currentEngine.toUpperCase()}] | Phiên ${ph} | ${p} | Tin cậy: ${conf}`;
   navigator.clipboard.writeText(text).then(() => showToast('✅ Đã copy: ' + text));
 }
 
-function pad2(n) {
-  return String(n).padStart(2, '0');
-}
+function pad2(n) { return String(n).padStart(2, '0'); }
 
 async function fetchData() {
   const base = currentBang === 'md5' ? '/api/md5' : '/api/hu';
+  const q = `?engine=${currentEngine}`;
   try {
     const [rPred, rStats] = await Promise.all([
-      fetch(base),
-      fetch(base + '/thongke'),
+      fetch(base + q),
+      fetch(base + '/thongke' + q),
     ]);
     const d = await rPred.json();
     const s = await rStats.json();
@@ -742,7 +1013,9 @@ async function fetchData() {
       return;
     }
     document.getElementById('errorBox').innerHTML = '';
+    lastData = d;
     render(d, s);
+    updatePip(d);
   } catch (e) {
     document.getElementById('errorBox').innerHTML = '<div class="err">⚠️ Không kết nối server</div>';
   }
@@ -757,6 +1030,8 @@ function render(d, s) {
   const rate = Number(d.ti_le || 0);
   document.getElementById('confVal').textContent = rate + '%';
   document.getElementById('confFill').style.width = Math.min(100, Math.max(0, rate)) + '%';
+  const fire = document.getElementById('fireTag');
+  fire.classList.toggle('show', rate >= 80);
 
   document.getElementById('phienDuDoan').textContent = '#' + (d['phien du doan'] ?? '--');
   document.getElementById('phien').textContent = '#' + (d.phien ?? '--');
@@ -784,7 +1059,6 @@ function render(d, s) {
     document.getElementById('stLoss').textContent = s.sai || 0;
     document.getElementById('stRate').textContent = (s.ty_le_dung || 0) + '%';
 
-    // Lọc các phiên đã có kết quả (bỏ dòng "Đang chờ"), lấy 10 phiên gần nhất
     const doneList = (s.danh_sach || []).filter(item => {
       const kqStr = String(item['kết quả'] || '');
       return kqStr.includes('✅') || kqStr.includes('❌');
@@ -816,6 +1090,81 @@ function render(d, s) {
   }
 }
 
+/* ═══ PIP LOGIC ═══ */
+function updatePip(d) {
+  if (!pipOn || !d) return;
+  const side = document.getElementById('pipSide');
+  side.textContent = d.du_doan === 'TAI' ? 'TÀI' : 'XỈU';
+  side.className = 'pip-side ' + (d.du_doan === 'TAI' ? 'tai' : 'xiu');
+
+  document.getElementById('pipMeta').textContent = `#${d['phien du doan'] ?? '--'} • ${d.ket_qua || '--'}`;
+
+  const rate = Number(d.ti_le || 0);
+  const fire = rate >= 80 ? ' 🔥' : '';
+  document.getElementById('pipConf').innerHTML = `<span class="${fire ? 'fire' : ''}">${rate}%${fire}</span>`;
+
+  document.getElementById('pipBang').textContent = currentBang.toUpperCase() + ' • ' + currentEngine.toUpperCase();
+}
+
+function openPip() {
+  pipOn = true;
+  document.getElementById('pipWin').classList.add('show');
+  document.getElementById('pipFAB').style.background = '#00FF00';
+  if (lastData) updatePip(lastData);
+}
+
+function closePip() {
+  pipOn = false;
+  document.getElementById('pipWin').classList.remove('show');
+  document.getElementById('pipFAB').style.background = '#FFFF00';
+}
+
+document.getElementById('pipFAB').addEventListener('click', () => {
+  if (pipOn) closePip(); else openPip();
+});
+
+/* Drag PIP window */
+(function initDragPip() {
+  const win = document.getElementById('pipWin');
+  const head = document.getElementById('pipHead');
+  let dragging = false, sx = 0, sy = 0, ox = 0, oy = 0;
+
+  function start(e) {
+    if (e.target.classList.contains('close')) return;
+    dragging = true;
+    const r = win.getBoundingClientRect();
+    sx = (e.touches ? e.touches[0].clientX : e.clientX);
+    sy = (e.touches ? e.touches[0].clientY : e.clientY);
+    ox = r.left; oy = r.top;
+    win.style.transition = 'none';
+    e.preventDefault();
+  }
+  function move(e) {
+    if (!dragging) return;
+    const cx = (e.touches ? e.touches[0].clientX : e.clientX);
+    const cy = (e.touches ? e.touches[0].clientY : e.clientY);
+    let nx = ox + (cx - sx);
+    let ny = oy + (cy - sy);
+    nx = Math.max(0, Math.min(window.innerWidth - win.offsetWidth, nx));
+    ny = Math.max(0, Math.min(window.innerHeight - win.offsetHeight, ny));
+    win.style.left = nx + 'px';
+    win.style.top = ny + 'px';
+    win.style.right = 'auto';
+    win.style.bottom = 'auto';
+  }
+  function end() {
+    dragging = false;
+    win.style.transition = '';
+  }
+
+  head.addEventListener('mousedown', start);
+  document.addEventListener('mousemove', move);
+  document.addEventListener('mouseup', end);
+  head.addEventListener('touchstart', start, {passive: false});
+  document.addEventListener('touchmove', move, {passive: false});
+  document.addEventListener('touchend', end);
+})();
+
 fetchData();
 setInterval(fetchData, 1000);
 </script>
@@ -825,7 +1174,7 @@ setInterval(fetchData, 1000);
 
 
 # ═══════════════════════════════════════════════════════
-# GET ROUTES (GIAO DIỆN + HŨ & MD5)
+# GET ROUTES
 # ═══════════════════════════════════════════════════════
 @app.route("/", methods=["GET"])
 def home():
@@ -837,7 +1186,8 @@ def index():
     return _json_resp({
         "status": "online",
         "game": "LC79",
-        "algorithm": "12-Algo Fast-Decay Precision",
+        "engines": ["fast", "jb36", "mix"],
+        "default_engine": DEFAULT_ENGINE,
         "routes": {
             "hu": ["/api/hu", "/api/hu/thongke", "/api/hu/history"],
             "md5": ["/api/md5", "/api/md5/thongke", "/api/md5/history"],
@@ -845,12 +1195,16 @@ def index():
     })
 
 
+def _get_engine():
+    return (request.args.get("engine") or DEFAULT_ENGINE).lower()
+
+
 @app.route("/api/hu", methods=["GET"])
 def get_hu():
     rows = _fetch("hu", force=(request.args.get("force") == "1"))
     if not rows:
         return _json_resp({"success": False, "error": "Không lấy được dữ liệu Hũ LC79"}, status=502)
-    return _json_resp(_build_predict(rows))
+    return _json_resp(_build_predict(rows, _get_engine()))
 
 
 @app.route("/api/hu/thongke", methods=["GET"])
@@ -858,8 +1212,9 @@ def get_hu_thongke():
     rows = _fetch("hu", force=(request.args.get("force") == "1"))
     if not rows:
         return _json_resp({"success": False, "error": "Không lấy được dữ liệu Hũ LC79"}, status=502)
-    pred_now = _build_predict(rows)
-    return _json_resp(_build_thongke(rows, pred_now))
+    eng = _get_engine()
+    pred_now = _build_predict(rows, eng)
+    return _json_resp(_build_thongke(rows, pred_now, eng))
 
 
 @app.route("/api/hu/history", methods=["GET"])
@@ -875,7 +1230,7 @@ def get_md5():
     rows = _fetch("md5", force=(request.args.get("force") == "1"))
     if not rows:
         return _json_resp({"success": False, "error": "Không lấy được dữ liệu MD5 LC79"}, status=502)
-    return _json_resp(_build_predict(rows))
+    return _json_resp(_build_predict(rows, _get_engine()))
 
 
 @app.route("/api/md5/thongke", methods=["GET"])
@@ -883,8 +1238,9 @@ def get_md5_thongke():
     rows = _fetch("md5", force=(request.args.get("force") == "1"))
     if not rows:
         return _json_resp({"success": False, "error": "Không lấy được dữ liệu MD5 LC79"}, status=502)
-    pred_now = _build_predict(rows)
-    return _json_resp(_build_thongke(rows, pred_now))
+    eng = _get_engine()
+    pred_now = _build_predict(rows, eng)
+    return _json_resp(_build_thongke(rows, pred_now, eng))
 
 
 @app.route("/api/md5/history", methods=["GET"])
