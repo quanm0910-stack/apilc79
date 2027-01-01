@@ -1,8 +1,17 @@
 # -*- coding: utf-8 -*-
 """
 LC79 Hũ + MD5 API + Giao diện Neo Brutalism
-Thuật toán hợp nhất: JOYBOY36 + FAST-DECAY 12 (1 engine duy nhất)
-Tính năng: PIP nổi ngoài app (Document Picture-in-Picture API + fallback)
+Thuật toán hợp nhất duy nhất: JOYBOY36 (36 thuật toán) + FAST-DECAY 12
+Tính năng PIP nổi ngoài app: Video Picture-in-Picture API (Canvas -> Video)
+GET routes:
+  - GET /                   : giao diện web Neo Brutalism
+  - GET /api/status         : JSON trạng thái & danh sách route
+  - GET /api/hu             : dự đoán bàn Hũ
+  - GET /api/hu/thongke     : thống kê đúng/sai bàn Hũ
+  - GET /api/hu/history     : lịch sử phiên bàn Hũ
+  - GET /api/md5            : dự đoán bàn MD5
+  - GET /api/md5/thongke    : thống kê đúng/sai bàn MD5
+  - GET /api/md5/history    : lịch sử phiên bàn MD5
 """
 
 import json
@@ -50,7 +59,10 @@ FDA = {
     "prec_weight": 0.5,
 }
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+)
 log = logging.getLogger("lc79-app")
 
 app = Flask(__name__)
@@ -88,7 +100,7 @@ def _to_bits(hist: List[str]) -> List[int]:
 
 
 # ═══════════════════════════════════════════════════════
-# FAST-DECAY 12 (nội bộ trong engine hợp nhất)
+# FAST-DECAY 12
 # ═══════════════════════════════════════════════════════
 def _ema_fast_decay(bits: List[int], half_life: float) -> List[float]:
     lam = 0.5 ** (1.0 / half_life)
@@ -207,7 +219,7 @@ ALGO_12 = [
 
 
 # ═══════════════════════════════════════════════════════
-# JOYBOY36
+# JOYBOY36 — 36 THUẬT TOÁN
 # ═══════════════════════════════════════════════════════
 JB_WEIGHTS = {"pattern": 1.15, "stat": 1.00, "counter": 0.95, "trend": 0.88}
 
@@ -463,30 +475,26 @@ JB_36 = [
 
 
 # ═══════════════════════════════════════════════════════
-# ENGINE HỢP NHẤT: JOYBOY36 + FAST-DECAY 12
+# ENGINE HỢP NHẤT DUY NHẤT: JOYBOY36 + FAST-DECAY 12
 # ═══════════════════════════════════════════════════════
 def predict_unified(hist: List[str]) -> Tuple[Optional[str], float]:
-    """
-    Engine duy nhất: kết hợp 36 thuật toán JoyBoy + 12 thuật toán Fast-Decay.
-    - JoyBoy36: vote có trọng số theo type (pattern 1.15, stat 1.0, counter 0.95, trend 0.88)
-    - Fast-Decay 12: vote có trọng số decay (half-life=8) + precision
-    - Tổng hợp: score_T vs score_X
-    """
     if len(hist) < 5:
         return (None, 0.0)
 
-    # 1) JOYBOY36
+    # 1) JOYBOY36 vote có trọng số
     jb_scores = {0: 0.0, 1: 0.0}
-    jb_votes = 0
     for fn in JB_36:
         try:
             v = fn(hist)
         except Exception:
             v = None
-        if v is None: continue
-        jb_votes += 1
+        if v is None:
+            continue
         w = JB_WEIGHTS.get(v["type"], 1.0)
         jb_scores[v["pred"]] += v["conf"] * w
+
+    jb_total = jb_scores[0] + jb_scores[1]
+    jb_diff = ((jb_scores[1] - jb_scores[0]) / jb_total) if jb_total > 0 else 0.0
 
     # 2) FAST-DECAY 12
     fd_votes = np.array([fn(hist) for fn in ALGO_12], dtype=float)
@@ -501,18 +509,11 @@ def predict_unified(hist: List[str]) -> Tuple[Optional[str], float]:
     else:
         fd_score = 0.0
 
-    # Normalize JoyBoy scores về dạng "score_T - score_X" tỉ lệ
-    jb_total = jb_scores[0] + jb_scores[1]
-    if jb_total > 0:
-        jb_diff = (jb_scores[1] - jb_scores[0]) / jb_total  # -1..1
-    else:
-        jb_diff = 0.0
-
-    # 3) Tổng hợp: JoyBoy36 (60%) + Fast-Decay12 (40%)
+    # 3) Tổng hợp: JoyBoy36 60% + Fast12 40%
     combined = jb_diff * 0.6 + fd_score * 0.4
 
     pred = "T" if combined >= 0 else "X"
-    conf = (combined + 1.0) / 2.0  # 0..1
+    conf = (combined + 1.0) / 2.0
     conf = min(max(conf, 0.0), 0.99)
 
     if REVERSE_MODE:
@@ -574,7 +575,8 @@ def _extract_rows(payload):
                 try:
                     iv = int(x)
                     if 1 <= iv <= 6: dices.append(iv)
-                except Exception: pass
+                except Exception:
+                    pass
 
         raw_tot = it.get("point") if it.get("point") is not None else it.get("tong")
         tot = None
@@ -599,7 +601,7 @@ def _extract_rows(payload):
         d1 = dices[0] if len(dices) >= 1 else None
         d2 = dices[1] if len(dices) >= 2 else None
         d3 = dices[2] if len(dices) >= 3 else None
-        chi_tiet = f"{d1}-{d2}-{d3}" if (d1 and d2 and d3) else ""
+        chi_tiet = f"{d1}-{d2}-{d3}" if (d1 is not None and d2 is not None and d3 is not None) else ""
         ket_qua_label = "Tài" if tx == "T" else "Xỉu"
         thoi_gian = str(it.get("thoi_gian") or it.get("time") or "")
 
@@ -672,12 +674,12 @@ def _build_predict(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
         "ti_le": ti_le,
         "cau": "".join(seq[-20:]),
         "credit": CREDIT,
-        "engine": "JOYBOY36+FAST12",
     }
 
 
 def _build_thongke(rows: List[Dict[str, Any]], pred_now: Dict[str, Any]) -> Dict[str, Any]:
     seq = [r["tx"] for r in rows]
+
     if len(seq) <= MIN_HIST_STATS:
         return {
             "tong_phien": len(rows), "dung": 0, "sai": 0,
@@ -737,7 +739,7 @@ def _build_history(rows, limit_raw=None):
 
 
 # ═══════════════════════════════════════════════════════
-# GIAO DIỆN + PIP NGOÀI APP
+# GIAO DIỆN NEO BRUTALISM + VIDEO PIP NỔI NGOÀI APP
 # ═══════════════════════════════════════════════════════
 HTML_TEMPLATE = r"""
 <!DOCTYPE html>
@@ -806,25 +808,19 @@ body{padding:16px 12px 40px;display:flex;justify-content:center;}
 .toast{position:fixed;bottom:24px;left:50%;transform:translateX(-50%) translateY(80px);background:#000;color:#FFFF00;padding:12px 20px;border:3px solid #FFFF00;font-size:13px;font-weight:900;box-shadow:4px 4px 0 #FFFF00;opacity:0;transition:.3s;z-index:9999;pointer-events:none;text-transform:uppercase;max-width:90%;}
 .toast.show{opacity:1;transform:translateX(-50%) translateY(0);}
 
-/* ═══ PIP FAB ═══ */
-#pipFAB{position:fixed;right:14px;bottom:80px;width:56px;height:56px;border-radius:50%;background:#FFFF00;border:3px solid #000;box-shadow:4px 4px 0 #000;display:flex;align-items:center;justify-content:center;font-size:26px;cursor:pointer;z-index:9998;transition:.15s;}
-#pipFAB:active{transform:translate(3px,3px);box-shadow:1px 1px 0 #000;}
-#pipFAB.on{background:#00FF00;}
+/* Nút PiP */
+.pip-btn-row{display:flex;gap:8px;margin-top:14px;}
+.pip-btn{flex:1;display:flex;align-items:center;justify-content:center;gap:6px;padding:11px;background:#00AAFF;border:3px solid #000;color:#000;font-weight:900;font-size:12px;cursor:pointer;box-shadow:4px 4px 0 #000;text-transform:uppercase;}
+.pip-btn:active{transform:translate(4px,4px);box-shadow:0 0 0 #000;}
+.pip-btn.on{background:#00FF00;}
 
-/* ═══ FALLBACK FLOATING (khi không hỗ trợ Document PiP) ═══ */
-#pipWin{position:fixed;right:14px;bottom:150px;width:170px;background:#FFF;border:3px solid #000;box-shadow:6px 6px 0 #000;z-index:9997;display:none;touch-action:none;}
-#pipWin.show{display:block;}
-.pip-head{background:#000;color:#FFFF00;font-size:10px;font-weight:900;padding:4px 8px;display:flex;justify-content:space-between;align-items:center;cursor:move;text-transform:uppercase;letter-spacing:1px;}
-.pip-head .close{background:#FF2222;color:#FFF;border:2px solid #000;width:18px;height:18px;display:flex;align-items:center;justify-content:center;font-size:12px;cursor:pointer;line-height:1;}
-.pip-body{padding:8px;}
-.pip-side{font-size:30px;font-weight:900;text-align:center;line-height:1;letter-spacing:2px;margin-bottom:4px;}
-.pip-side.tai{color:#FF2222;text-shadow:2px 2px 0 #000;}
-.pip-side.xiu{color:#0066FF;text-shadow:2px 2px 0 #000;}
-.pip-side.waiting{font-size:14px;color:#888;}
-.pip-meta{font-size:9px;color:#000;font-weight:900;text-align:center;margin-top:4px;letter-spacing:.5px;text-transform:uppercase;}
-.pip-conf{font-size:11px;font-weight:900;text-align:center;margin-top:2px;}
-.pip-conf .fire{color:#FF8800;}
-.pip-bang{font-size:8px;text-align:center;background:#FFFF00;border-top:2px solid #000;padding:2px;font-weight:900;text-transform:uppercase;letter-spacing:1px;}
+/* FAB nổi */
+#pipFAB{position:fixed;right:14px;bottom:80px;width:56px;height:56px;border-radius:50%;background:#00AAFF;border:3px solid #000;box-shadow:4px 4px 0 #000;display:flex;align-items:center;justify-content:center;font-size:24px;cursor:pointer;z-index:9998;}
+#pipFAB.on{background:#00FF00;}
+#pipFAB:active{transform:translate(3px,3px);box-shadow:1px 1px 0 #000;}
+
+/* Video ẩn */
+#pipVideo{position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;opacity:0;pointer-events:none;}
 </style>
 </head>
 <body>
@@ -880,7 +876,10 @@ body{padding:16px 12px 40px;display:flex;justify-content:center;}
       </div>
     </div>
 
-    <button class="copy-btn" onclick="copyResult()">📋 Copy Dự Đoán</button>
+    <div class="pip-btn-row">
+      <button class="pip-btn" id="pipBtn" onclick="toggleVideoPip()">📺 PiP Nổi Ngoài App</button>
+      <button class="copy-btn" style="margin-top:0;flex:1" onclick="copyResult()">📋 Copy</button>
+    </div>
   </div>
 
   <div class="foot">
@@ -889,28 +888,22 @@ body{padding:16px 12px 40px;display:flex;justify-content:center;}
   </div>
 </div>
 
-<div id="pipFAB" title="Bật PIP nổi">🎈</div>
-
-<div id="pipWin">
-  <div class="pip-head" id="pipHead">
-    <span>🎈 PIP</span>
-    <span class="close" onclick="closePipFallback()">×</span>
-  </div>
-  <div class="pip-body">
-    <div class="pip-side waiting" id="pipSide">--</div>
-    <div class="pip-meta" id="pipMeta">--</div>
-    <div class="pip-conf" id="pipConf">--</div>
-  </div>
-  <div class="pip-bang" id="pipBang">HŨ</div>
-</div>
-
+<!-- Nút nổi PiP -->
+<div id="pipFAB" title="Bật PiP nổi">📺</div>
+<!-- Video ẩn cho PiP -->
+<video id="pipVideo" playsinline muted></video>
 <div id="toast" class="toast"></div>
 
 <script>
 let currentBang = 'hu';
-let pipActive = false;
-let pipDocWin = null;    // Document Picture-in-Picture window (nếu hỗ trợ)
 let lastData = null;
+
+let pipActive = false;
+let pipVideo = null;
+let pipCanvas = null;
+let pipCtx = null;
+let pipStream = null;
+let pipLoopTimer = null;
 
 function showToast(msg) {
   const t = document.getElementById('toast');
@@ -927,6 +920,7 @@ function switchTab(bang) {
   p.className = 'pred-side waiting';
   p.textContent = 'Đang tải...';
   document.getElementById('confWrap').style.display = 'none';
+  if (lastData) drawPipCanvas();
   fetchData();
 }
 
@@ -957,7 +951,7 @@ async function fetchData() {
     document.getElementById('errorBox').innerHTML = '';
     lastData = d;
     render(d, s);
-    updatePip(d);
+    if (pipActive) drawPipCanvas();
   } catch (e) {
     document.getElementById('errorBox').innerHTML = '<div class="err">⚠️ Không kết nối server</div>';
   }
@@ -972,8 +966,7 @@ function render(d, s) {
   const rate = Number(d.ti_le || 0);
   document.getElementById('confVal').textContent = rate + '%';
   document.getElementById('confFill').style.width = Math.min(100, Math.max(0, rate)) + '%';
-  const fire = document.getElementById('fireTag');
-  fire.classList.toggle('show', rate >= 80);
+  document.getElementById('fireTag').classList.toggle('show', rate >= 80);
 
   document.getElementById('phienDuDoan').textContent = '#' + (d['phien du doan'] ?? '--');
   document.getElementById('phien').textContent = '#' + (d.phien ?? '--');
@@ -1033,185 +1026,160 @@ function render(d, s) {
 }
 
 /* ═══════════════════════════════════════════════════════
-   PIP NGOÀI APP — Document Picture-in-Picture API
-   (nổi trên cả app khác, hoạt động khi chuyển tab/app)
+   VIDEO PIP — NỔI NGOÀI APP TRÊN ANDROID/IOS
+   Vẽ Canvas -> captureStream -> Video -> requestPictureInPicture
    ═══════════════════════════════════════════════════════ */
-async function togglePip() {
+function drawPipCanvas() {
+  if (!pipCanvas || !pipCtx) return;
+  const W = pipCanvas.width, H = pipCanvas.height;
+  const d = lastData || {};
+  const isTai = d.du_doan === 'TAI';
+  const rate = Number(d.ti_le || 0);
+  const isFire = rate >= 80;
+
+  // Nền trắng
+  pipCtx.fillStyle = '#FFFFFF';
+  pipCtx.fillRect(0, 0, W, H);
+
+  // Header vàng
+  pipCtx.fillStyle = '#FFFF00';
+  pipCtx.fillRect(0, 0, W, 44);
+  pipCtx.strokeStyle = '#000000';
+  pipCtx.lineWidth = 3;
+  pipCtx.strokeRect(0, 0, W, 44);
+
+  pipCtx.fillStyle = '#000000';
+  pipCtx.font = 'bold 22px monospace';
+  pipCtx.textAlign = 'left';
+  pipCtx.fillText('LC79 • ' + currentBang.toUpperCase(), 14, 30);
+
+  // Badge "Trực tiếp" góc phải
+  pipCtx.fillStyle = '#00FF00';
+  pipCtx.fillRect(W - 110, 8, 100, 28);
+  pipCtx.strokeRect(W - 110, 8, 100, 28);
+  pipCtx.fillStyle = '#000';
+  pipCtx.font = 'bold 14px monospace';
+  pipCtx.textAlign = 'center';
+  pipCtx.fillText('● Trực tiếp', W - 60, 27);
+
+  // Nhãn phiên
+  pipCtx.fillStyle = '#000';
+  pipCtx.font = 'bold 22px monospace';
+  pipCtx.textAlign = 'center';
+  pipCtx.fillText('Phiên #' + (d['phien du doan'] ?? '--'), W/2, 78);
+
+  // Khung TÀI / XỈU to
+  const boxX = 20, boxY = 94, boxW = W - 40, boxH = 110;
+  pipCtx.fillStyle = isTai ? '#FF2222' : '#0066FF';
+  pipCtx.fillRect(boxX, boxY, boxW, boxH);
+  pipCtx.strokeStyle = '#000';
+  pipCtx.lineWidth = 4;
+  pipCtx.strokeRect(boxX, boxY, boxW, boxH);
+
+  pipCtx.fillStyle = '#FFFFFF';
+  pipCtx.font = 'bold 68px monospace';
+  pipCtx.textAlign = 'center';
+  pipCtx.textBaseline = 'middle';
+  pipCtx.fillText(isTai ? 'TÀI' : 'XỈU', W/2, boxY + boxH/2);
+  pipCtx.textBaseline = 'alphabetic';
+
+  // Tin cậy
+  pipCtx.fillStyle = '#000';
+  pipCtx.font = 'bold 24px monospace';
+  pipCtx.textAlign = 'center';
+  pipCtx.fillText(`Tin cậy: ${rate}%${isFire ? ' 🔥' : ''}`, W/2, 236);
+
+  // Thanh tin cậy
+  const barX = 40, barY = 248, barW = W - 80, barH = 16;
+  pipCtx.fillStyle = '#FFFFFF';
+  pipCtx.fillRect(barX, barY, barW, barH);
+  pipCtx.strokeRect(barX, barY, barW, barH);
+  pipCtx.fillStyle = isFire ? '#FF8800' : '#00FF00';
+  pipCtx.fillRect(barX, barY, barW * Math.min(1, rate / 100), barH);
+  pipCtx.strokeRect(barX, barY, barW, barH);
+
+  // Kết quả trước
+  pipCtx.fillStyle = '#555';
+  pipCtx.font = 'bold 16px monospace';
+  pipCtx.textAlign = 'center';
+  pipCtx.fillText('Ván trước: ' + (d.ket_qua || '--') + ' ' + (d.chi_tiet || ''), W/2, 290);
+
+  // Footer
+  pipCtx.fillStyle = '#000';
+  pipCtx.fillRect(0, H - 34, W, 34);
+  pipCtx.fillStyle = '#FFFF00';
+  pipCtx.font = 'bold 16px monospace';
+  pipCtx.textAlign = 'center';
+  pipCtx.fillText('JOYBOY36 + FAST12', W/2, H - 12);
+}
+
+async function toggleVideoPip() {
   if (pipActive) {
-    await closePip();
+    stopVideoPip();
     return;
   }
-  // Ưu tiên Document Picture-in-Picture API (Chrome/Edge 116+)
-  if ('documentPictureInPicture' in window) {
-    try {
-      await openDocumentPip();
-      return;
-    } catch (e) {
-      console.warn('Document PiP failed:', e);
-      showToast('⚠️ PiP lỗi, dùng cửa sổ nổi');
-    }
+
+  // Kiểm tra hỗ trợ
+  if (!document.pictureInPictureEnabled) {
+    showToast('⚠️ Trình duyệt không hỗ trợ PiP video');
+    return;
   }
-  // Fallback: cửa sổ nổi trong trang
-  openFallbackPip();
-}
 
-async function openDocumentPip() {
-  const pipWin = await documentPictureInPicture.requestWindow({
-    width: 220,
-    height: 240,
-  });
+  try {
+    // Tạo canvas ẩn
+    pipCanvas = document.createElement('canvas');
+    pipCanvas.width = 480;
+    pipCanvas.height = 340;
+    pipCtx = pipCanvas.getContext('2d');
+    drawPipCanvas();
 
-  // Copy styles
-  pipWin.document.head.innerHTML = `
-    <meta charset="UTF-8">
-    <style>
-      *{box-sizing:border-box;margin:0;padding:0;font-family:'Space Mono','Courier New',monospace;user-select:none;}
-      html,body{width:100%;height:100%;overflow:hidden;background:#FFF;}
-      body{display:flex;flex-direction:column;}
-      .pip-head{background:#000;color:#FFFF00;font-size:10px;font-weight:900;padding:5px 10px;text-transform:uppercase;letter-spacing:1px;display:flex;justify-content:space-between;align-items:center;flex-shrink:0;}
-      .pip-head .dot{display:inline-block;width:8px;height:8px;background:#00FF00;border:2px solid #000;margin-right:6px;vertical-align:middle;animation:pulse 1.2s infinite;}
-      @keyframes pulse{0%,100%{opacity:1}50%{opacity:.4}}
-      .pip-body{flex:1;display:flex;flex-direction:column;justify-content:center;align-items:center;padding:10px;background:#FFF;}
-      .pip-side{font-size:52px;font-weight:900;line-height:1;letter-spacing:3px;padding:8px 0;text-align:center;}
-      .pip-side.tai{color:#FF2222;text-shadow:3px 3px 0 #000;}
-      .pip-side.xiu{color:#0066FF;text-shadow:3px 3px 0 #000;}
-      .pip-side.waiting{font-size:16px;color:#888;}
-      .pip-meta{font-size:11px;color:#000;font-weight:900;text-align:center;margin-top:8px;letter-spacing:.5px;text-transform:uppercase;}
-      .pip-conf{font-size:14px;font-weight:900;text-align:center;margin-top:6px;padding:4px 10px;background:#F0F0F0;border:2px solid #000;}
-      .pip-conf .fire{color:#FF8800;}
-      .pip-bang{font-size:10px;text-align:center;background:#FFFF00;border-top:2px solid #000;padding:4px;font-weight:900;text-transform:uppercase;letter-spacing:1px;flex-shrink:0;}
-    </style>
-  `;
-  pipWin.document.body.innerHTML = `
-    <div class="pip-head"><span><span class="dot"></span>LC79 LIVE</span><span id="pipTime">--:--:--</span></div>
-    <div class="pip-body">
-      <div class="pip-side waiting" id="pipSide">--</div>
-      <div class="pip-meta" id="pipMeta">--</div>
-      <div class="pip-conf" id="pipConf">--</div>
-    </div>
-    <div class="pip-bang" id="pipBang">HŨ</div>
-  `;
+    // Canvas -> stream -> video
+    pipStream = pipCanvas.captureStream(4); // 4 fps cho mượt
+    pipVideo = document.getElementById('pipVideo');
+    pipVideo.srcObject = pipStream;
+    await pipVideo.play();
 
-  pipDocWin = pipWin;
-  pipActive = true;
-  document.getElementById('pipFAB').classList.add('on');
+    // Request PiP
+    await pipVideo.requestPictureInPicture();
 
-  // Update lần đầu
-  if (lastData) updatePip(lastData);
+    pipActive = true;
+    document.getElementById('pipBtn').classList.add('on');
+    document.getElementById('pipBtn').textContent = '⏹ Tắt PiP';
+    document.getElementById('pipFAB').classList.add('on');
+    showToast('📺 Đã bật PiP — thoát trình duyệt vẫn nổi!');
 
-  // Khi người dùng đóng PiP
-  pipWin.addEventListener('pagehide', () => {
-    pipDocWin = null;
-    pipActive = false;
-    document.getElementById('pipFAB').classList.remove('on');
-  });
-}
+    // Vẽ lại liên tục để đồng bộ dữ liệu mới
+    pipLoopTimer = setInterval(drawPipCanvas, 500);
 
-function openFallbackPip() {
-  pipActive = true;
-  document.getElementById('pipFAB').classList.add('on');
-  document.getElementById('pipWin').classList.add('show');
-  if (lastData) updatePip(lastData);
-}
-
-async function closePip() {
-  if (pipDocWin) {
-    try { pipDocWin.close(); } catch(e) {}
-    pipDocWin = null;
+    pipVideo.addEventListener('leavepictureinpicture', () => {
+      stopVideoPipCleanup();
+    });
+  } catch (e) {
+    console.error('PiP error:', e);
+    showToast('⚠️ Không mở được PiP: ' + (e.message || e.name));
+    stopVideoPipCleanup();
   }
+}
+
+function stopVideoPip() {
+  if (document.pictureInPictureElement) {
+    document.exitPictureInPicture().catch(() => {});
+  }
+  stopVideoPipCleanup();
+}
+
+function stopVideoPipCleanup() {
   pipActive = false;
+  if (pipLoopTimer) { clearInterval(pipLoopTimer); pipLoopTimer = null; }
+  if (pipStream) { pipStream.getTracks().forEach(t => t.stop()); pipStream = null; }
+  const v = document.getElementById('pipVideo');
+  if (v) { v.srcObject = null; }
+  const btn = document.getElementById('pipBtn');
+  if (btn) { btn.classList.remove('on'); btn.textContent = '📺 PiP Nổi Ngoài App'; }
   document.getElementById('pipFAB').classList.remove('on');
-  document.getElementById('pipWin').classList.remove('show');
 }
 
-function closePipFallback() {
-  closePip();
-}
-
-function updatePip(d) {
-  if (!pipActive || !d) return;
-
-  const sideText = d.du_doan === 'TAI' ? 'TÀI' : 'XỈU';
-  const sideClass = d.du_doan === 'TAI' ? 'tai' : 'xiu';
-  const rate = Number(d.ti_le || 0);
-  const fireStr = rate >= 80 ? ' 🔥' : '';
-  const metaText = `#${d['phien du doan'] ?? '--'} • ${d.ket_qua || '--'}`;
-  const bangText = currentBang.toUpperCase();
-  const now = new Date();
-  const timeStr = `${pad2(now.getHours())}:${pad2(now.getMinutes())}:${pad2(now.getSeconds())}`;
-
-  // Update Document PiP window nếu có
-  if (pipDocWin && !pipDocWin.closed) {
-    const doc = pipDocWin.document;
-    const s = doc.getElementById('pipSide');
-    if (s) { s.textContent = sideText; s.className = 'pip-side ' + sideClass; }
-    const m = doc.getElementById('pipMeta');
-    if (m) m.textContent = metaText;
-    const c = doc.getElementById('pipConf');
-    if (c) c.innerHTML = `<span class="${fireStr ? 'fire' : ''}">${rate}%${fireStr}</span>`;
-    const b = doc.getElementById('pipBang');
-    if (b) b.textContent = bangText;
-    const t = doc.getElementById('pipTime');
-    if (t) t.textContent = timeStr;
-  }
-
-  // Update fallback floating window
-  const fbSide = document.getElementById('pipSide');
-  if (fbSide) {
-    fbSide.textContent = sideText;
-    fbSide.className = 'pip-side ' + sideClass;
-  }
-  const fbMeta = document.getElementById('pipMeta');
-  if (fbMeta) fbMeta.textContent = metaText;
-  const fbConf = document.getElementById('pipConf');
-  if (fbConf) fbConf.innerHTML = `<span class="${fireStr ? 'fire' : ''}">${rate}%${fireStr}</span>`;
-  const fbBang = document.getElementById('pipBang');
-  if (fbBang) fbBang.textContent = bangText;
-}
-
-document.getElementById('pipFAB').addEventListener('click', togglePip);
-
-/* Drag fallback window */
-(function initDragPip() {
-  const win = document.getElementById('pipWin');
-  const head = document.getElementById('pipHead');
-  let dragging = false, sx = 0, sy = 0, ox = 0, oy = 0;
-
-  function start(e) {
-    if (e.target.classList.contains('close')) return;
-    dragging = true;
-    const r = win.getBoundingClientRect();
-    sx = (e.touches ? e.touches[0].clientX : e.clientX);
-    sy = (e.touches ? e.touches[0].clientY : e.clientY);
-    ox = r.left; oy = r.top;
-    win.style.transition = 'none';
-    e.preventDefault();
-  }
-  function move(e) {
-    if (!dragging) return;
-    const cx = (e.touches ? e.touches[0].clientX : e.clientX);
-    const cy = (e.touches ? e.touches[0].clientY : e.clientY);
-    let nx = ox + (cx - sx);
-    let ny = oy + (cy - sy);
-    nx = Math.max(0, Math.min(window.innerWidth - win.offsetWidth, nx));
-    ny = Math.max(0, Math.min(window.innerHeight - win.offsetHeight, ny));
-    win.style.left = nx + 'px';
-    win.style.top = ny + 'px';
-    win.style.right = 'auto';
-    win.style.bottom = 'auto';
-  }
-  function end() {
-    dragging = false;
-    win.style.transition = '';
-  }
-
-  head.addEventListener('mousedown', start);
-  document.addEventListener('mousemove', move);
-  document.addEventListener('mouseup', end);
-  head.addEventListener('touchstart', start, {passive: false});
-  document.addEventListener('touchmove', move, {passive: false});
-  document.addEventListener('touchend', end);
-})();
+document.getElementById('pipFAB').addEventListener('click', toggleVideoPip);
 
 fetchData();
 setInterval(fetchData, 1000);
