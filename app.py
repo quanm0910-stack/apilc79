@@ -1,15 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-LC79 Hũ + MD5 API + Giao diện Neo Brutalism + PIP + JoyBoy36
-GET routes:
-  - GET /                   : giao diện web
-  - GET /api/status         : JSON trạng thái
-  - GET /api/hu             : dự đoán bàn Hũ  (?engine=fast|jb36|mix)
-  - GET /api/hu/thongke     : thống kê Hũ
-  - GET /api/hu/history     : lịch sử Hũ
-  - GET /api/md5            : dự đoán bàn MD5 (?engine=fast|jb36|mix)
-  - GET /api/md5/thongke    : thống kê MD5
-  - GET /api/md5/history    : lịch sử MD5
+LC79 Hũ + MD5 API + Giao diện Neo Brutalism
+Thuật toán hợp nhất: JOYBOY36 + FAST-DECAY 12 (1 engine duy nhất)
+Tính năng: PIP nổi ngoài app (Document Picture-in-Picture API + fallback)
 """
 
 import json
@@ -48,7 +41,6 @@ HTTP_RETRIES = int(os.environ.get("TX_HTTP_RETRIES", "2"))
 REVERSE_MODE = os.environ.get("REVERSE_MODE", "0").strip() in ("1", "true", "True")
 
 MIN_HIST_STATS = 10
-DEFAULT_ENGINE = os.environ.get("TX_ENGINE", "mix").strip().lower()
 
 FDA = {
     "half_life": 8,
@@ -89,12 +81,15 @@ def _json_resp(data: Any, status: int = 200) -> Response:
 
 
 # ═══════════════════════════════════════════════════════
-# ENGINE A: 12-ALGO FAST-DECAY PRECISION
+# HELPERS
 # ═══════════════════════════════════════════════════════
 def _to_bits(hist: List[str]) -> List[int]:
     return [1 if c == "T" else 0 for c in hist]
 
 
+# ═══════════════════════════════════════════════════════
+# FAST-DECAY 12 (nội bộ trong engine hợp nhất)
+# ═══════════════════════════════════════════════════════
 def _ema_fast_decay(bits: List[int], half_life: float) -> List[float]:
     lam = 0.5 ** (1.0 / half_life)
     out: List[float] = []
@@ -211,28 +206,8 @@ ALGO_12 = [
 ]
 
 
-def predict_fast_decay(hist: List[str]) -> Tuple[Optional[str], float]:
-    min_h = min(FDA["min_hist"], max(6, len(hist)))
-    if len(hist) < min_h:
-        return (None, 0.0)
-    votes = np.array([fn(hist) for fn in ALGO_12], dtype=float)
-    ages = np.arange(len(votes) - 1, -1, -1, dtype=float)
-    decay_w = FDA["lambda"] ** ages
-    precision_w = np.abs(votes) + FDA["prec_weight"]
-    w = decay_w * precision_w
-    s = float(w.sum())
-    if s == 0.0: return (None, 0.0)
-    w /= s
-    score = float(np.sum(votes * w))
-    conf = (score + 1.0) / 2.0
-    pred = "T" if score >= FDA["threshold"] else "X"
-    if REVERSE_MODE:
-        pred = "X" if pred == "T" else "T"
-    return (pred, round(min(max(conf, 0.0), 0.99) * 100.0, 1))
-
-
 # ═══════════════════════════════════════════════════════
-# ENGINE B: JOYBOY36
+# JOYBOY36
 # ═══════════════════════════════════════════════════════
 JB_WEIGHTS = {"pattern": 1.15, "stat": 1.00, "counter": 0.95, "trend": 0.88}
 
@@ -431,23 +406,16 @@ def jb_25_cau_11(h):
 
 
 def _jb_shape(h, shape):
-    """Detect shape [a,b,...] repeating; predict next."""
-    pat = []
-    for v in shape:
-        pat.extend([None] * v)  # placeholder
     total = sum(shape)
     if len(h) < total * 2: return None
     b = _to_bits(h[-(total * 2):])
-    # Try split into blocks of len=shape[i]
     idx = 0
     blocks = []
     for v in shape:
         blocks.append(b[idx:idx+v]); idx += v
-    # All blocks must be uniform
     for blk in blocks:
         if len(set(blk)) != 1: return None
     vals = [blk[0] for blk in blocks]
-    # Alternating pattern?
     if all(vals[i] != vals[i+1] for i in range(len(vals)-1)):
         return _jb_vote(vals[0], 1.0, "pattern")
     return None
@@ -494,71 +462,63 @@ JB_36 = [
 ]
 
 
-def predict_joyboy36(hist: List[str]) -> Tuple[Optional[str], float]:
+# ═══════════════════════════════════════════════════════
+# ENGINE HỢP NHẤT: JOYBOY36 + FAST-DECAY 12
+# ═══════════════════════════════════════════════════════
+def predict_unified(hist: List[str]) -> Tuple[Optional[str], float]:
+    """
+    Engine duy nhất: kết hợp 36 thuật toán JoyBoy + 12 thuật toán Fast-Decay.
+    - JoyBoy36: vote có trọng số theo type (pattern 1.15, stat 1.0, counter 0.95, trend 0.88)
+    - Fast-Decay 12: vote có trọng số decay (half-life=8) + precision
+    - Tổng hợp: score_T vs score_X
+    """
     if len(hist) < 5:
         return (None, 0.0)
 
-    scores = {0: 0.0, 1: 0.0}
+    # 1) JOYBOY36
+    jb_scores = {0: 0.0, 1: 0.0}
+    jb_votes = 0
     for fn in JB_36:
         try:
             v = fn(hist)
         except Exception:
             v = None
-        if v is None:
-            continue
+        if v is None: continue
+        jb_votes += 1
         w = JB_WEIGHTS.get(v["type"], 1.0)
-        scores[v["pred"]] += v["conf"] * w
+        jb_scores[v["pred"]] += v["conf"] * w
 
-    tot = scores[0] + scores[1]
-    if tot == 0:
-        return (None, 0.0)
+    # 2) FAST-DECAY 12
+    fd_votes = np.array([fn(hist) for fn in ALGO_12], dtype=float)
+    ages = np.arange(len(fd_votes) - 1, -1, -1, dtype=float)
+    decay_w = FDA["lambda"] ** ages
+    precision_w = np.abs(fd_votes) + FDA["prec_weight"]
+    w_fd = decay_w * precision_w
+    s_fd = float(w_fd.sum())
+    if s_fd > 0:
+        w_fd /= s_fd
+        fd_score = float(np.sum(fd_votes * w_fd))  # -1..1
+    else:
+        fd_score = 0.0
 
-    pred_bit = 1 if scores[1] >= scores[0] else 0
-    conf = max(scores[0], scores[1]) / tot
-    pred = "T" if pred_bit == 1 else "X"
+    # Normalize JoyBoy scores về dạng "score_T - score_X" tỉ lệ
+    jb_total = jb_scores[0] + jb_scores[1]
+    if jb_total > 0:
+        jb_diff = (jb_scores[1] - jb_scores[0]) / jb_total  # -1..1
+    else:
+        jb_diff = 0.0
+
+    # 3) Tổng hợp: JoyBoy36 (60%) + Fast-Decay12 (40%)
+    combined = jb_diff * 0.6 + fd_score * 0.4
+
+    pred = "T" if combined >= 0 else "X"
+    conf = (combined + 1.0) / 2.0  # 0..1
+    conf = min(max(conf, 0.0), 0.99)
 
     if REVERSE_MODE:
         pred = "X" if pred == "T" else "T"
 
-    return (pred, round(min(max(conf, 0.0), 0.99) * 100.0, 1))
-
-
-# ═══════════════════════════════════════════════════════
-# ENGINE DISPATCHER
-# ═══════════════════════════════════════════════════════
-def predict_with_engine(hist: List[str], engine: str) -> Tuple[Optional[str], float, str]:
-    """Returns (pred, conf, engine_used)."""
-    eng = (engine or DEFAULT_ENGINE).lower()
-    if eng not in ("fast", "jb36", "mix"):
-        eng = "mix"
-
-    if eng == "fast":
-        p, c = predict_fast_decay(hist)
-        return (p, c, "fast")
-
-    if eng == "jb36":
-        p, c = predict_joyboy36(hist)
-        return (p, c, "jb36")
-
-    # mix: combine both engines weighted
-    p1, c1 = predict_fast_decay(hist)
-    p2, c2 = predict_joyboy36(hist)
-    if p1 is None and p2 is None:
-        return (None, 0.0, "mix")
-    if p1 is None:
-        return (p2, c2, "mix")
-    if p2 is None:
-        return (p1, c1, "mix")
-
-    # Weighted vote (fast has slightly higher priority when conflict, weight 1.0 vs 0.9)
-    s_t = 0.0
-    s_x = 0.0
-    for p, c, wt in ((p1, c1, 1.0), (p2, c2, 0.9)):
-        if p == "T": s_t += c * wt
-        else: s_x += c * wt
-    pred = "T" if s_t >= s_x else "X"
-    conf = (max(s_t, s_x) / (s_t + s_x)) * 100.0 if (s_t + s_x) > 0 else 50.0
-    return (pred, round(min(max(conf, 0.0), 0.99), 1), "mix")
+    return (pred, round(conf * 100.0, 1))
 
 
 # ═══════════════════════════════════════════════════════
@@ -694,10 +654,10 @@ def _next_phien(phien_val):
     return (int(m.group(0)) + 1) if m else None
 
 
-def _build_predict(rows: List[Dict[str, Any]], engine: str = "mix") -> Dict[str, Any]:
+def _build_predict(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     last = rows[-1]
     seq = [r["tx"] for r in rows]
-    pred_tx, ti_le, eng_used = predict_with_engine(seq, engine)
+    pred_tx, ti_le = predict_unified(seq)
     if pred_tx is None:
         pred_tx = "T" if seq.count("T") >= seq.count("X") else "X"
         ti_le = 50.0
@@ -712,22 +672,22 @@ def _build_predict(rows: List[Dict[str, Any]], engine: str = "mix") -> Dict[str,
         "ti_le": ti_le,
         "cau": "".join(seq[-20:]),
         "credit": CREDIT,
-        "engine": eng_used,
+        "engine": "JOYBOY36+FAST12",
     }
 
 
-def _build_thongke(rows: List[Dict[str, Any]], pred_now: Dict[str, Any], engine: str = "mix") -> Dict[str, Any]:
+def _build_thongke(rows: List[Dict[str, Any]], pred_now: Dict[str, Any]) -> Dict[str, Any]:
     seq = [r["tx"] for r in rows]
     if len(seq) <= MIN_HIST_STATS:
         return {
             "tong_phien": len(rows), "dung": 0, "sai": 0,
-            "ty_le_dung": 0.0, "danh_sach": [], "engine": engine,
+            "ty_le_dung": 0.0, "danh_sach": [],
         }
 
     dung = 0; sai = 0; evals = []
     for i in range(MIN_HIST_STATS, len(seq)):
         sub = seq[:i]
-        p_tx, conf, _ = predict_with_engine(sub, engine)
+        p_tx, conf = predict_unified(sub)
         if p_tx is None: continue
         actual_tx = seq[i]
         ok = (p_tx == actual_tx)
@@ -756,7 +716,7 @@ def _build_thongke(rows: List[Dict[str, Any]], pred_now: Dict[str, Any], engine:
 
     return {
         "tong_phien": len(rows), "dung": dung, "sai": sai,
-        "ty_le_dung": ty_le_dung, "danh_sach": danh_sach, "engine": engine,
+        "ty_le_dung": ty_le_dung, "danh_sach": danh_sach,
     }
 
 
@@ -777,7 +737,7 @@ def _build_history(rows, limit_raw=None):
 
 
 # ═══════════════════════════════════════════════════════
-# GIAO DIỆN NEO BRUTALISM + PIP
+# GIAO DIỆN + PIP NGOÀI APP
 # ═══════════════════════════════════════════════════════
 HTML_TEMPLATE = r"""
 <!DOCTYPE html>
@@ -800,10 +760,6 @@ body{padding:16px 12px 40px;display:flex;justify-content:center;}
 .tab{flex:1;padding:12px 10px;text-align:center;font-size:12px;font-weight:900;letter-spacing:.5px;cursor:pointer;color:#000;background:#FFF;text-transform:uppercase;transition:.15s;}
 .tab.active{background:#00FF00;}
 .tab+.tab{border-left:3px solid #000;}
-.engine-bar{display:flex;gap:0;margin-bottom:14px;border:3px solid #000;box-shadow:4px 4px 0 #000;}
-.eng-btn{flex:1;padding:8px 6px;text-align:center;font-size:10px;font-weight:900;cursor:pointer;color:#000;background:#FFF;text-transform:uppercase;transition:.15s;letter-spacing:.5px;}
-.eng-btn.active{background:#FF8800;color:#000;}
-.eng-btn+.eng-btn{border-left:3px solid #000;}
 .card{background:#FFF;border:3px solid #000;box-shadow:6px 6px 0 #000;padding:16px;margin-bottom:14px;}
 .pred-label{font-size:10px;color:#000;text-transform:uppercase;letter-spacing:2px;text-align:center;margin-bottom:12px;font-weight:900;background:#FFFF00;display:inline-block;padding:3px 8px;border:2px solid #000;margin-left:50%;transform:translateX(-50%);}
 .pred-side{text-align:center;font-size:52px;font-weight:900;line-height:1;letter-spacing:3px;padding:8px 0;transition:.3s;}
@@ -850,10 +806,12 @@ body{padding:16px 12px 40px;display:flex;justify-content:center;}
 .toast{position:fixed;bottom:24px;left:50%;transform:translateX(-50%) translateY(80px);background:#000;color:#FFFF00;padding:12px 20px;border:3px solid #FFFF00;font-size:13px;font-weight:900;box-shadow:4px 4px 0 #FFFF00;opacity:0;transition:.3s;z-index:9999;pointer-events:none;text-transform:uppercase;max-width:90%;}
 .toast.show{opacity:1;transform:translateX(-50%) translateY(0);}
 
-/* ═══ PIP FLOATING WIDGET ═══ */
-#pipFAB{position:fixed;right:14px;bottom:80px;width:56px;height:56px;border-radius:50%;background:#FFFF00;border:3px solid #000;box-shadow:4px 4px 0 #000;display:flex;align-items:center;justify-content:center;font-size:26px;cursor:pointer;z-index:9998;transition:.15s;touch-action:none;}
+/* ═══ PIP FAB ═══ */
+#pipFAB{position:fixed;right:14px;bottom:80px;width:56px;height:56px;border-radius:50%;background:#FFFF00;border:3px solid #000;box-shadow:4px 4px 0 #000;display:flex;align-items:center;justify-content:center;font-size:26px;cursor:pointer;z-index:9998;transition:.15s;}
 #pipFAB:active{transform:translate(3px,3px);box-shadow:1px 1px 0 #000;}
+#pipFAB.on{background:#00FF00;}
 
+/* ═══ FALLBACK FLOATING (khi không hỗ trợ Document PiP) ═══ */
 #pipWin{position:fixed;right:14px;bottom:150px;width:170px;background:#FFF;border:3px solid #000;box-shadow:6px 6px 0 #000;z-index:9997;display:none;touch-action:none;}
 #pipWin.show{display:block;}
 .pip-head{background:#000;color:#FFFF00;font-size:10px;font-weight:900;padding:4px 8px;display:flex;justify-content:space-between;align-items:center;cursor:move;text-transform:uppercase;letter-spacing:1px;}
@@ -873,18 +831,12 @@ body{padding:16px 12px 40px;display:flex;justify-content:center;}
 <div class="wrap">
   <div class="brand">
     <h1>🎲 LC79 TÀI XỈU AI</h1>
-    <p>JoyBoy36 • Fast-Decay • PIP • Neo Brutalism</p>
+    <p>JOYBOY36 + FAST-DECAY 12 • PIP NỔI</p>
   </div>
 
   <div class="tabs">
     <div class="tab active" data-bang="hu" onclick="switchTab('hu')">🎯 HŨ</div>
     <div class="tab" data-bang="md5" onclick="switchTab('md5')">💎 MD5</div>
-  </div>
-
-  <div class="engine-bar">
-    <div class="eng-btn" data-eng="fast" onclick="switchEngine('fast')">FAST 12</div>
-    <div class="eng-btn active" data-eng="mix" onclick="switchEngine('mix')">MIX</div>
-    <div class="eng-btn" data-eng="jb36" onclick="switchEngine('jb36')">JOYBOY 36</div>
   </div>
 
   <div id="errorBox"></div>
@@ -937,14 +889,12 @@ body{padding:16px 12px 40px;display:flex;justify-content:center;}
   </div>
 </div>
 
-<!-- PIP FAB -->
-<div id="pipFAB" title="Bật PIP">🎈</div>
+<div id="pipFAB" title="Bật PIP nổi">🎈</div>
 
-<!-- PIP WINDOW -->
 <div id="pipWin">
   <div class="pip-head" id="pipHead">
     <span>🎈 PIP</span>
-    <span class="close" onclick="closePip()">×</span>
+    <span class="close" onclick="closePipFallback()">×</span>
   </div>
   <div class="pip-body">
     <div class="pip-side waiting" id="pipSide">--</div>
@@ -958,8 +908,8 @@ body{padding:16px 12px 40px;display:flex;justify-content:center;}
 
 <script>
 let currentBang = 'hu';
-let currentEngine = 'mix';
-let pipOn = false;
+let pipActive = false;
+let pipDocWin = null;    // Document Picture-in-Picture window (nếu hỗ trợ)
 let lastData = null;
 
 function showToast(msg) {
@@ -980,19 +930,12 @@ function switchTab(bang) {
   fetchData();
 }
 
-function switchEngine(eng) {
-  if (eng === currentEngine) return;
-  currentEngine = eng;
-  document.querySelectorAll('.eng-btn').forEach(b => b.classList.toggle('active', b.dataset.eng === eng));
-  fetchData();
-}
-
 function copyResult() {
   const p = document.getElementById('predSide').textContent;
   const ph = document.getElementById('phienDuDoan').textContent;
   const conf = document.getElementById('confVal').textContent;
   if (p === 'Đang tải...' || p === 'Đang chờ...') return;
-  const text = `LC79 ${currentBang.toUpperCase()} [${currentEngine.toUpperCase()}] | Phiên ${ph} | ${p} | Tin cậy: ${conf}`;
+  const text = `LC79 ${currentBang.toUpperCase()} | Phiên ${ph} | ${p} | Tin cậy: ${conf}`;
   navigator.clipboard.writeText(text).then(() => showToast('✅ Đã copy: ' + text));
 }
 
@@ -1000,11 +943,10 @@ function pad2(n) { return String(n).padStart(2, '0'); }
 
 async function fetchData() {
   const base = currentBang === 'md5' ? '/api/md5' : '/api/hu';
-  const q = `?engine=${currentEngine}`;
   try {
     const [rPred, rStats] = await Promise.all([
-      fetch(base + q),
-      fetch(base + '/thongke' + q),
+      fetch(base),
+      fetch(base + '/thongke'),
     ]);
     const d = await rPred.json();
     const s = await rStats.json();
@@ -1090,40 +1032,146 @@ function render(d, s) {
   }
 }
 
-/* ═══ PIP LOGIC ═══ */
-function updatePip(d) {
-  if (!pipOn || !d) return;
-  const side = document.getElementById('pipSide');
-  side.textContent = d.du_doan === 'TAI' ? 'TÀI' : 'XỈU';
-  side.className = 'pip-side ' + (d.du_doan === 'TAI' ? 'tai' : 'xiu');
-
-  document.getElementById('pipMeta').textContent = `#${d['phien du doan'] ?? '--'} • ${d.ket_qua || '--'}`;
-
-  const rate = Number(d.ti_le || 0);
-  const fire = rate >= 80 ? ' 🔥' : '';
-  document.getElementById('pipConf').innerHTML = `<span class="${fire ? 'fire' : ''}">${rate}%${fire}</span>`;
-
-  document.getElementById('pipBang').textContent = currentBang.toUpperCase() + ' • ' + currentEngine.toUpperCase();
+/* ═══════════════════════════════════════════════════════
+   PIP NGOÀI APP — Document Picture-in-Picture API
+   (nổi trên cả app khác, hoạt động khi chuyển tab/app)
+   ═══════════════════════════════════════════════════════ */
+async function togglePip() {
+  if (pipActive) {
+    await closePip();
+    return;
+  }
+  // Ưu tiên Document Picture-in-Picture API (Chrome/Edge 116+)
+  if ('documentPictureInPicture' in window) {
+    try {
+      await openDocumentPip();
+      return;
+    } catch (e) {
+      console.warn('Document PiP failed:', e);
+      showToast('⚠️ PiP lỗi, dùng cửa sổ nổi');
+    }
+  }
+  // Fallback: cửa sổ nổi trong trang
+  openFallbackPip();
 }
 
-function openPip() {
-  pipOn = true;
+async function openDocumentPip() {
+  const pipWin = await documentPictureInPicture.requestWindow({
+    width: 220,
+    height: 240,
+  });
+
+  // Copy styles
+  pipWin.document.head.innerHTML = `
+    <meta charset="UTF-8">
+    <style>
+      *{box-sizing:border-box;margin:0;padding:0;font-family:'Space Mono','Courier New',monospace;user-select:none;}
+      html,body{width:100%;height:100%;overflow:hidden;background:#FFF;}
+      body{display:flex;flex-direction:column;}
+      .pip-head{background:#000;color:#FFFF00;font-size:10px;font-weight:900;padding:5px 10px;text-transform:uppercase;letter-spacing:1px;display:flex;justify-content:space-between;align-items:center;flex-shrink:0;}
+      .pip-head .dot{display:inline-block;width:8px;height:8px;background:#00FF00;border:2px solid #000;margin-right:6px;vertical-align:middle;animation:pulse 1.2s infinite;}
+      @keyframes pulse{0%,100%{opacity:1}50%{opacity:.4}}
+      .pip-body{flex:1;display:flex;flex-direction:column;justify-content:center;align-items:center;padding:10px;background:#FFF;}
+      .pip-side{font-size:52px;font-weight:900;line-height:1;letter-spacing:3px;padding:8px 0;text-align:center;}
+      .pip-side.tai{color:#FF2222;text-shadow:3px 3px 0 #000;}
+      .pip-side.xiu{color:#0066FF;text-shadow:3px 3px 0 #000;}
+      .pip-side.waiting{font-size:16px;color:#888;}
+      .pip-meta{font-size:11px;color:#000;font-weight:900;text-align:center;margin-top:8px;letter-spacing:.5px;text-transform:uppercase;}
+      .pip-conf{font-size:14px;font-weight:900;text-align:center;margin-top:6px;padding:4px 10px;background:#F0F0F0;border:2px solid #000;}
+      .pip-conf .fire{color:#FF8800;}
+      .pip-bang{font-size:10px;text-align:center;background:#FFFF00;border-top:2px solid #000;padding:4px;font-weight:900;text-transform:uppercase;letter-spacing:1px;flex-shrink:0;}
+    </style>
+  `;
+  pipWin.document.body.innerHTML = `
+    <div class="pip-head"><span><span class="dot"></span>LC79 LIVE</span><span id="pipTime">--:--:--</span></div>
+    <div class="pip-body">
+      <div class="pip-side waiting" id="pipSide">--</div>
+      <div class="pip-meta" id="pipMeta">--</div>
+      <div class="pip-conf" id="pipConf">--</div>
+    </div>
+    <div class="pip-bang" id="pipBang">HŨ</div>
+  `;
+
+  pipDocWin = pipWin;
+  pipActive = true;
+  document.getElementById('pipFAB').classList.add('on');
+
+  // Update lần đầu
+  if (lastData) updatePip(lastData);
+
+  // Khi người dùng đóng PiP
+  pipWin.addEventListener('pagehide', () => {
+    pipDocWin = null;
+    pipActive = false;
+    document.getElementById('pipFAB').classList.remove('on');
+  });
+}
+
+function openFallbackPip() {
+  pipActive = true;
+  document.getElementById('pipFAB').classList.add('on');
   document.getElementById('pipWin').classList.add('show');
-  document.getElementById('pipFAB').style.background = '#00FF00';
   if (lastData) updatePip(lastData);
 }
 
-function closePip() {
-  pipOn = false;
+async function closePip() {
+  if (pipDocWin) {
+    try { pipDocWin.close(); } catch(e) {}
+    pipDocWin = null;
+  }
+  pipActive = false;
+  document.getElementById('pipFAB').classList.remove('on');
   document.getElementById('pipWin').classList.remove('show');
-  document.getElementById('pipFAB').style.background = '#FFFF00';
 }
 
-document.getElementById('pipFAB').addEventListener('click', () => {
-  if (pipOn) closePip(); else openPip();
-});
+function closePipFallback() {
+  closePip();
+}
 
-/* Drag PIP window */
+function updatePip(d) {
+  if (!pipActive || !d) return;
+
+  const sideText = d.du_doan === 'TAI' ? 'TÀI' : 'XỈU';
+  const sideClass = d.du_doan === 'TAI' ? 'tai' : 'xiu';
+  const rate = Number(d.ti_le || 0);
+  const fireStr = rate >= 80 ? ' 🔥' : '';
+  const metaText = `#${d['phien du doan'] ?? '--'} • ${d.ket_qua || '--'}`;
+  const bangText = currentBang.toUpperCase();
+  const now = new Date();
+  const timeStr = `${pad2(now.getHours())}:${pad2(now.getMinutes())}:${pad2(now.getSeconds())}`;
+
+  // Update Document PiP window nếu có
+  if (pipDocWin && !pipDocWin.closed) {
+    const doc = pipDocWin.document;
+    const s = doc.getElementById('pipSide');
+    if (s) { s.textContent = sideText; s.className = 'pip-side ' + sideClass; }
+    const m = doc.getElementById('pipMeta');
+    if (m) m.textContent = metaText;
+    const c = doc.getElementById('pipConf');
+    if (c) c.innerHTML = `<span class="${fireStr ? 'fire' : ''}">${rate}%${fireStr}</span>`;
+    const b = doc.getElementById('pipBang');
+    if (b) b.textContent = bangText;
+    const t = doc.getElementById('pipTime');
+    if (t) t.textContent = timeStr;
+  }
+
+  // Update fallback floating window
+  const fbSide = document.getElementById('pipSide');
+  if (fbSide) {
+    fbSide.textContent = sideText;
+    fbSide.className = 'pip-side ' + sideClass;
+  }
+  const fbMeta = document.getElementById('pipMeta');
+  if (fbMeta) fbMeta.textContent = metaText;
+  const fbConf = document.getElementById('pipConf');
+  if (fbConf) fbConf.innerHTML = `<span class="${fireStr ? 'fire' : ''}">${rate}%${fireStr}</span>`;
+  const fbBang = document.getElementById('pipBang');
+  if (fbBang) fbBang.textContent = bangText;
+}
+
+document.getElementById('pipFAB').addEventListener('click', togglePip);
+
+/* Drag fallback window */
 (function initDragPip() {
   const win = document.getElementById('pipWin');
   const head = document.getElementById('pipHead');
@@ -1186,8 +1234,7 @@ def index():
     return _json_resp({
         "status": "online",
         "game": "LC79",
-        "engines": ["fast", "jb36", "mix"],
-        "default_engine": DEFAULT_ENGINE,
+        "algorithm": "JOYBOY36 + FAST-DECAY 12 (unified)",
         "routes": {
             "hu": ["/api/hu", "/api/hu/thongke", "/api/hu/history"],
             "md5": ["/api/md5", "/api/md5/thongke", "/api/md5/history"],
@@ -1195,16 +1242,12 @@ def index():
     })
 
 
-def _get_engine():
-    return (request.args.get("engine") or DEFAULT_ENGINE).lower()
-
-
 @app.route("/api/hu", methods=["GET"])
 def get_hu():
     rows = _fetch("hu", force=(request.args.get("force") == "1"))
     if not rows:
         return _json_resp({"success": False, "error": "Không lấy được dữ liệu Hũ LC79"}, status=502)
-    return _json_resp(_build_predict(rows, _get_engine()))
+    return _json_resp(_build_predict(rows))
 
 
 @app.route("/api/hu/thongke", methods=["GET"])
@@ -1212,9 +1255,8 @@ def get_hu_thongke():
     rows = _fetch("hu", force=(request.args.get("force") == "1"))
     if not rows:
         return _json_resp({"success": False, "error": "Không lấy được dữ liệu Hũ LC79"}, status=502)
-    eng = _get_engine()
-    pred_now = _build_predict(rows, eng)
-    return _json_resp(_build_thongke(rows, pred_now, eng))
+    pred_now = _build_predict(rows)
+    return _json_resp(_build_thongke(rows, pred_now))
 
 
 @app.route("/api/hu/history", methods=["GET"])
@@ -1230,7 +1272,7 @@ def get_md5():
     rows = _fetch("md5", force=(request.args.get("force") == "1"))
     if not rows:
         return _json_resp({"success": False, "error": "Không lấy được dữ liệu MD5 LC79"}, status=502)
-    return _json_resp(_build_predict(rows, _get_engine()))
+    return _json_resp(_build_predict(rows))
 
 
 @app.route("/api/md5/thongke", methods=["GET"])
@@ -1238,9 +1280,8 @@ def get_md5_thongke():
     rows = _fetch("md5", force=(request.args.get("force") == "1"))
     if not rows:
         return _json_resp({"success": False, "error": "Không lấy được dữ liệu MD5 LC79"}, status=502)
-    eng = _get_engine()
-    pred_now = _build_predict(rows, eng)
-    return _json_resp(_build_thongke(rows, pred_now, eng))
+    pred_now = _build_predict(rows)
+    return _json_resp(_build_thongke(rows, pred_now))
 
 
 @app.route("/api/md5/history", methods=["GET"])
